@@ -1,6 +1,6 @@
 //! Working with files: copy, move, rename, delete, the clipboard, and dropping.
 
-use crate::app::{AfterEvent, App, Ask, AskFor, Bar, Focus, Scope, Tile, Timer};
+use crate::app::{AfterEvent, App, Ask, AskFor, Bar, Focus, Scope, Tile, Timer, Undo};
 use crate::data::Move;
 use crate::desk::Message;
 use crate::jobs::{self, JobResult};
@@ -43,6 +43,10 @@ pub fn unpack(data: &[u8]) -> Vec<String> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Effect { None, Copy, Move }
 
+/// What takes in what is dropped.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Goal { Nothing, Folder(String), Album(u64) }
+
 /// As in File Explorer: moves on the same drive and copies to another one, unless Shift or Ctrl says otherwise.
 pub fn effect_of(files: &[String], target: &str, ctrl: bool, shift: bool, may_move: bool) -> Effect {
     let Some(first) = files.first() else { return Effect::None };
@@ -84,7 +88,7 @@ impl App {
     }
 
     fn start_job(&mut self, text: String, part: Option<f32>) -> Arc<AtomicBool> {
-        self.undo.clear();
+        self.undo = Undo::Nothing;
         self.bar = Bar::Working { text, part };
         self.dirty = true;
         let stop = Arc::new(AtomicBool::new(false));
@@ -101,7 +105,7 @@ impl App {
     pub fn transferred(&mut self, result: JobResult, target: &str, moving: bool, photos: bool) {
         self.job = None;
         let undo = moving && !result.done.is_empty();
-        if undo { self.data.moved(&result.done); self.undo.clone_from(&result.done); }
+        if undo { self.data.moved(&result.done); self.undo = Undo::Moves(result.done.clone()); }
         for (path, why) in &result.failed { self.data.log(&format!("{} {path} to {target} failed: {why}", if moving { "Moving" } else { "Copying" })); }
         let mut text = format!("{}{} {} to {}.", if result.stopped { "Stopped. " } else { "" }, if moving { "Moved" } else { "Copied" },
             count(result.shots, if photos { "photo" } else { "item" }), self.name_of_folder(target));
@@ -133,8 +137,12 @@ impl App {
     }
 
     pub fn undo(&mut self) {
-        if self.job.is_some() || self.undo.is_empty() { return; }
-        let moves = std::mem::take(&mut self.undo);
+        if self.job.is_some() { return; }
+        let moves = match std::mem::take(&mut self.undo) {
+            Undo::Nothing => return,
+            Undo::Moves(moves) => moves,
+            Undo::Album { id, shots, put } => return if put { self.take_from(id, shots, false) } else { self.put_into(id, shots) },
+        };
         let post = self.post.clone();
         std::thread::spawn(move || post.send(Message::Undone { back: jobs::undo(&moves), of: moves.len() }));
     }
@@ -164,7 +172,7 @@ impl App {
     }
 
     pub fn ask_new_folder(&mut self) {
-        if self.scope == Scope::Favorites || self.folder.is_empty() { return; }
+        if self.scope.is_gathered() || self.folder.is_empty() { return; }
         let detail = format!("In {}", self.name_of_folder(&self.folder));
         self.ask("New folder".into(), detail, "Create", Some("New folder"), AskFor::NewFolder);
     }
@@ -191,11 +199,11 @@ impl App {
     }
 
     /// Asks something in the window itself. With `text` there is a line to type in.
-    fn ask(&mut self, title: String, detail: String, yes: &'static str, text: Option<&str>, about: AskFor) {
+    pub fn ask(&mut self, title: String, detail: String, yes: &'static str, text: Option<&str>, about: AskFor) {
         if self.ask.is_some() { return; }
         let field = text.map(|text| { let mut field = Edit::new(200); field.set(text); field.select_all(); field });
         self.focus = if field.is_some() { Focus::Ask } else { Focus::Zone(crate::app::Act::AskMain) };
-        self.ask = Some(Ask { title, detail, yes, field, wrong: None, about });
+        self.ask = Some(Ask { title, detail, yes, no: "Cancel", field, wrong: None, part: None, about });
         self.start_blinking();
         self.dirty = true;
     }
@@ -203,9 +211,12 @@ impl App {
     pub fn start_blinking(&mut self) { self.blink = true; self.set(Timer::Blink, 530); }
 
     pub fn answer(&mut self, yes: bool) {
+        // Nothing to agree to while something is on its way.
+        if yes && self.ask.as_ref().is_some_and(|ask| ask.yes.is_empty()) { return; }
         let Some(mut ask) = self.ask.take() else { return };
         self.dirty = true;
         self.focus = Focus::Sheet;
+        if matches!(ask.about, AskFor::Update) { return self.answer_update(yes); }
         if !yes { return; }
         let text = ask.field.as_ref().map(|field| field.text().to_owned()).unwrap_or_default();
         let wrong = match &ask.about {
@@ -214,7 +225,7 @@ impl App {
                 Ok(done) => {
                     self.data.moved(&done);
                     let name = files.first().map(|file| if *folder { name_of(file) } else { media::split_name(name_of(file)).0 }).unwrap_or_default().to_owned();
-                    self.undo.clone_from(&done);
+                    self.undo = Undo::Moves(done.clone());
                     self.finish(format!("Renamed {name}."), true);
                     self.count_hearts();
                     if *folder { self.reread_tree(parents(&done)); }
@@ -224,7 +235,11 @@ impl App {
                 Err(wrong) => Some(wrong),
             },
             AskFor::NewFolder => self.make_folder(&text),
+            AskFor::NewAlbum { shots } => self.make_album(&text, shots.clone()),
+            AskFor::RenameAlbum(id) => self.rename_album(*id, &text),
+            AskFor::DeleteAlbum(id) => return self.delete_album(*id),
             AskFor::Delete { .. } => { if let AskFor::Delete { paths, what, folder } = ask.about { self.delete(paths, what, folder); } return; }
+            AskFor::Update => return,
         };
         if wrong.is_some() { ask.wrong = wrong; self.ask = Some(ask); self.focus = Focus::Ask; }
     }
@@ -269,7 +284,9 @@ impl App {
     pub fn copy(&mut self, moving: bool, menu: bool) {
         let photos = self.targets(menu);
         if photos.is_empty() { return; }
-        let paths: Vec<String> = self.paths_of(&photos).into_iter().flatten().collect();
+        let paths: Vec<String> = if moving { self.paths_of(&photos).into_iter().flatten().collect() } else { self.handed_out(&photos) };
+        let sharing = !moving && matches!(self.scope, Scope::Album(_));
+        let left_out = sharing && photos.iter().any(|&i| self.photos[i].files.len() > 1);
         let put = Clipboard::open(self.window).is_some_and(|clipboard| {
             clipboard.clear();
             clipboard.put(FILES, &pack(&paths)).is_ok() && clipboard.put(drop_effect(), &(if moving { 2u32 } else { 5 }).to_le_bytes()).is_ok()
@@ -277,7 +294,8 @@ impl App {
         if !put { return self.finish(BUSY.into(), false); }
         for photo in &mut self.photos { photo.cut = false; }
         if moving { for &i in &photos { self.photos[i].cut = true; } }
-        self.finish(format!("{} {}. Paste with Ctrl+V in another folder, here or in File Explorer.", if moving { "Cut" } else { "Copied" }, count(photos.len(), "photo")), false);
+        self.finish(format!("{} {}{}. Paste with Ctrl+V in another {}.", if moving { "Cut" } else { "Copied" }, count(photos.len(), "photo"), if left_out { " without RAW files" } else { "" },
+            if sharing { "program or folder" } else { "folder, here or in File Explorer" }), false);
     }
 
     pub fn can_paste(&self) -> bool { self.scope != Scope::Favorites && Clipboard::has(FILES) }
@@ -287,6 +305,8 @@ impl App {
         let Some(clipboard) = Clipboard::open(self.window) else { return self.finish(BUSY.into(), false) };
         let paths = clipboard.get(FILES).map(|data| unpack(&data)).unwrap_or_default();
         let moving = clipboard.get(drop_effect()).is_some_and(|effect| effect.first().is_some_and(|effect| effect & 2 != 0));
+        // An album only remembers where they are, so files that were cut can still be pasted into a folder.
+        if let Scope::Album(id) = self.scope { drop(clipboard); return self.gather(paths, id); }
         // Cut files can only be pasted once.
         if moving { clipboard.clear(); }
         drop(clipboard);
@@ -310,16 +330,23 @@ impl App {
 
     // ---- Dropping ----
 
+    /// The files that other programs get. Out of an album, only those that can be seen: that is what gets shared, and hardly anybody takes RAW files.
+    fn handed_out(&self, photos: &[usize]) -> Vec<String> {
+        if matches!(self.scope, Scope::Album(_)) { return photos.iter().map(|&i| self.photos[i].path().to_owned()).collect(); }
+        self.paths_of(photos).into_iter().flatten().collect()
+    }
+
     /// What a photo that is picked up with the mouse takes along.
     pub fn load_of(&self, photo: usize) -> Vec<String> {
         let photos = if self.photos[photo].selected { self.visible().filter(|&i| self.photos[i].selected).collect() } else { vec![photo] };
-        self.paths_of(&photos).into_iter().flatten().collect()
+        self.handed_out(&photos)
     }
 
     /// Something is dropped here. The answer is for the program it comes from.
-    pub fn take_drop(&mut self, files: Vec<String>, target: &str, effect: Effect) {
+    pub fn take_drop(&mut self, files: Vec<String>, target: Goal, effect: Effect) {
         self.target = None;
-        if effect != Effect::None && self.job.is_none() { self.receive(files, target, effect == Effect::Move); }
+        if effect == Effect::None || self.job.is_some() { return; }
+        match target { Goal::Nothing => {} Goal::Folder(folder) => self.receive(files, &folder, effect == Effect::Move), Goal::Album(id) => self.gather(files, id) }
     }
 }
 

@@ -38,8 +38,8 @@ impl Pc {
         let _ = fs::remove_dir_all(&root);
         let places = Places { folder: root.join("Programs\\Gallery+"), desktop: root.join("Desktop"), start_menu: root.join("Start"), data: root.join("Data"), key: format!(r"Software\GalleryPlus.Tests\{name}") };
         let _ = registry::delete(&places.key);
-        for folder in [&places.desktop, &places.data.join("backup")] { fs::create_dir_all(folder).unwrap(); }
-        for file in ["favorites.json", "favorites.json.bak", "turns.json", "pins.json", "settings.json", "log.txt", "backup\\favorites-2026-12-30.json", "favorites.json.damaged-639", "mine.txt", "favorites.txt"] {
+        for folder in [&places.desktop, &places.data.join("backup"), &places.data.join("albums\\backup")] { fs::create_dir_all(folder).unwrap(); }
+        for file in ["favorites.json", "favorites.json.bak", "turns.json", "pins.json", "settings.json", "log.txt", "backup\\favorites-2026-12-30.json", "albums\\639.json", "albums\\639.json.bak", "albums\\backup\\639-2026-12-30.json", "favorites.json.damaged-639", "mine.txt", "favorites.txt"] {
             fs::write(places.data.join(file), if file.starts_with("favorites.json") { FAVORITES } else { file }).unwrap();
         }
         Pc { root, places }
@@ -51,7 +51,7 @@ impl Pc {
     fn entry(&self, name: &str) -> Option<String> { registry::text(&self.places.key, name) }
     /// Every file of the app's own folder, with what is in it and when it was written.
     fn data(&self) -> Vec<(PathBuf, Vec<u8>, std::time::SystemTime)> {
-        let mut all: Vec<_> = [&self.places.data, &self.places.data.join("backup")].into_iter().flat_map(|folder| fs::read_dir(folder).into_iter().flatten().flatten()).map(|file| file.path()).filter(|path| path.is_file())
+        let mut all: Vec<_> = [&self.places.data, &self.places.data.join("backup"), &self.places.data.join("albums"), &self.places.data.join("albums\\backup")].into_iter().flat_map(|folder| fs::read_dir(folder).into_iter().flatten().flatten()).map(|file| file.path()).filter(|path| path.is_file())
             .map(|path| (path.clone(), fs::read(&path).unwrap(), fs::metadata(&path).unwrap().modified().unwrap())).collect();
         all.sort();
         all
@@ -124,7 +124,7 @@ fn installs_updates_and_removes() {
 fn favorites_are_never_touched() {
     let pc = Pc::new("favorites");
     let before = pc.data();
-    assert_eq!(before.len(), 10);
+    assert_eq!(before.len(), 13);
     let mut setup = pc.setup();
     setup.install(FIRST, "1.0.0", &|_| {}).unwrap();
     assert_eq!(pc.data(), before, "installing doesn't touch the favorites");
@@ -138,7 +138,7 @@ fn favorites_are_never_touched() {
     pc.setup().install(FIRST, "5.0.0", &|_| {}).unwrap();
     assert_eq!(pc.data(), before, "so they are all there again afterwards");
     pc.setup().remove(true).unwrap();
-    assert_eq!((files(&pc.places.data).as_str(), pc.places.data.join("backup").exists()), ("favorites.txt mine.txt", false), "asked to, it forgets everything the app wrote, and only that");
+    assert_eq!((files(&pc.places.data).as_str(), pc.places.data.join("backup").exists() || pc.places.data.join("albums").exists()), ("favorites.txt mine.txt", false), "asked to, it forgets everything the app wrote, and only that");
 }
 
 #[test]
@@ -227,7 +227,7 @@ fn trouble_leaves_the_app_whole() {
         assert!(is_known(setup.install(FIRST, "1.0.0", &|_| {}), "Gallery+ is open"), "an app that is open isn't replaced");
         assert!(is_known(setup.remove(true), "Gallery+ is open"), "or removed");
     }
-    assert_eq!((pc.files().as_str(), pc.data().len()), (SECOND_FILES, 10), "all of it is still there");
+    assert_eq!((pc.files().as_str(), pc.data().len()), (SECOND_FILES, 13), "all of it is still there");
     {
         // Windows runs the uninstaller from the folder it has to delete.
         let _running = Running::new(&pc.places.folder.join(REMOVER));
@@ -308,7 +308,7 @@ fn the_pages_lead_through_it() {
     assert_eq!(first.seen(), "Gallery+ is ready|Open Gallery+|Close", "then the app can be opened");
     assert_eq!(first.detail(), "You'll find it on the desktop and in the Start menu.");
     first.shot("ready");
-    assert_eq!(first.page(|page| { page.run(Act::Main); page.wish.take() }), Some(Wish::Launch(pc.places.folder.join(APP))));
+    assert_eq!(first.page(|page| { page.run(Act::Main); (page.wish.take(), page.installation.app()) }), (Some(Wish::Launch), pc.places.folder.join(APP)));
     assert!(pc.on_desktop().exists() && pc.setup().installed().as_deref() == Some("1.0.0"), "it really is installed");
     first.click(Act::Side);
     assert!(!first.is_open(), "the window closes");
@@ -341,7 +341,7 @@ fn the_pages_lead_through_it() {
     drop(again);
 
     let update = Bench::new(&pc, Some(SECOND), "2.0.0");
-    assert_eq!((update.seen().as_str(), update.detail().as_str()), ("Gallery+|Update|Cancel", "You have version 1.0.0. This one is 2.0.0. Your favorites and settings stay as they are."), "another version updates");
+    assert_eq!((update.seen().as_str(), update.detail().as_str()), ("Gallery+|Update|Cancel", "You have version 1.0.0. This one is 2.0.0. Your favorites, albums and settings stay as they are."), "another version updates");
     update.shot("update");
     {
         let _running = Running::new(&pc.places.folder.join(APP));
@@ -371,7 +371,47 @@ fn the_pages_lead_through_it() {
     remove.finish();
     assert_eq!(remove.seen(), "Gallery+ is removed|Close", "then only closing is left");
     remove.shot("removed");
-    assert!(!apps.join("Gallery+").exists() && apps.join("file").exists() && pc.data().len() == 10, "it really is gone, and nothing else");
+    assert!(!apps.join("Gallery+").exists() && apps.join("file").exists() && pc.data().len() == 13, "it really is gone, and nothing else");
+}
+
+#[test]
+fn an_update_needs_no_clicks() {
+    let pc = Pc::new("update");
+    pc.setup().install(FIRST, "1.0.0", &|_| {}).unwrap();
+    let before = pc.data();
+    let update = |app: String| {
+        let canvas = Canvas::new(Graphics::open().unwrap(), None, (SIZE.0 as u32, SIZE.1 as u32), 1.0).unwrap();
+        let bench = Bench(hidden(Page::update(pc.setup(), Some(SECOND), "2.0.0", app), canvas));
+        look(|shell| shell.page.paint(&mut shell.canvas).unwrap());
+        bench
+    };
+    let finish = |bench: &Bench| bench.page(|page| { while page.is_working() { std::thread::sleep(Duration::from_millis(5)); page.tick(); } });
+
+    // It waits for the app, which closes a moment later.
+    let mut app = Running::new(&pc.places.folder.join(APP));
+    let bench = update(app.0.id().to_string());
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(bench.page(|page| page.is_working() && page.zones.is_empty()) && pc.setup().installed().as_deref() == Some("1.0.0"), "nothing is replaced while the app is open");
+    assert_eq!((bench.page(|page| page.heading), bench.detail().as_str()), ("Updating Gallery+", "Version 2.0.0 is on its way. The app opens again by itself."));
+    bench.shot("updating");
+    app.0.kill().unwrap();
+    finish(&bench);
+    assert_eq!((bench.page(|page| page.wish.take()), pc.setup().installed().as_deref()), (Some(Wish::Launch), Some("2.0.0")), "then it goes on by itself, and opens the app");
+    assert_eq!((pc.files().as_str(), pc.on_desktop().exists()), (SECOND_FILES, false), "without a shortcut on the desktop that nobody asked for");
+    assert_eq!(bench.seen(), "Gallery+ is ready|Open Gallery+|Close", "if Windows refuses, the button is still there");
+    drop(bench);
+
+    // Another window of the app is still open.
+    let other = Running::new(&pc.places.folder.join(APP));
+    let bench = update("0".into());
+    finish(&bench);
+    assert_eq!((bench.seen().as_str(), bench.detail().as_str(), bench.page(|page| page.wish.take())), ("Updating Gallery+|Try again|Close", "Gallery+ is open. Close it, then try again.", None));
+    bench.shot("update-open");
+    drop(other);
+    bench.page(|page| page.run(Act::Main));
+    finish(&bench);
+    assert_eq!(bench.page(|page| page.wish.take()), Some(Wish::Launch), "trying again opens it too");
+    assert_eq!(pc.data(), before, "the favorites are as they were");
 }
 
 #[test]
@@ -391,7 +431,7 @@ fn a_screen_reader_can_use_it() {
         all
     };
     let names: Vec<String> = walk().into_iter().map(|one| one.0).collect();
-    for name in ["A photo explorer for your folders, with favorites, pinned folders and film simulation recipes.", "Install to (recommended)", "Change where the app is installed", "Add a shortcut to the desktop", "Install", "Cancel"] {
+    for name in ["A photo explorer for your folders, with favorites, albums, pinned folders and film simulation recipes.", "Install to (recommended)", "Change where the app is installed", "Add a shortcut to the desktop", "Install", "Cancel"] {
         assert!(names.iter().any(|one| one == name), "{name} is missing in {names:?}");
     }
     let find = |name: &str| walk().into_iter().find(|one| one.0 == name).unwrap_or_else(|| panic!("{name} isn't there")).1;

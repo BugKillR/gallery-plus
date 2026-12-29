@@ -1,6 +1,6 @@
 //! The folders in the side bar. They are one flat list, in which the insides of an expanded folder follow right after it.
 
-use crate::app::{Act, App, Glide, Pane, Scope};
+use crate::app::{Act, App, Glide, Pane};
 use crate::desk::{Message, Roots};
 use crate::marks::Marks;
 use crate::media::{self, FolderEntry, is_folder, is_inside, is_leaf, is_same, name_of, parent};
@@ -136,7 +136,7 @@ impl App {
     pub fn reveal_in_tree(&mut self) {
         self.tree.current = None;
         self.tree.goal = None;
-        if self.scope == Scope::Favorites { return; }
+        if self.scope.is_gathered() { return; }
         // A pinned folder can be in the list twice. The one that was clicked is the one to mark.
         if let Some(clicked) = self.tree.clicked && self.tree.find(clicked).is_some_and(|node| is_same(&node.path, &self.folder)) { self.tree.current = Some(clicked); return; }
         self.tree.clicked = None;
@@ -191,7 +191,7 @@ impl App {
     /// The folders on the way, starting at the closest of Windows' own places in the side bar. Only the last ones, because the first
     /// matter least. The open folder isn't among them: its name stands right below, as the title.
     pub fn crumbs(&self) -> Vec<Crumb> {
-        if self.scope == Scope::Favorites || self.folder.is_empty() { return Vec::new(); }
+        if self.scope.is_gathered() || self.folder.is_empty() { return Vec::new(); }
         let start = self.tree.places.iter().filter(|place| is_same(place, &self.folder) || is_inside(&self.folder, place)).max_by_key(|place| place.len());
         let mut way = Vec::new();
         let mut at = Some(self.folder.as_str());

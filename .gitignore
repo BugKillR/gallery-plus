@@ -2,6 +2,6 @@ target/
 dist/
 
 # The first version, written in C#. Kept on this PC only.
-old/
-bin/
-obj/
+/old/
+/bin/
+/obj/

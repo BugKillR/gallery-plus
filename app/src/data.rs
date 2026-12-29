@@ -1,4 +1,4 @@
-//! Choices and pinned folders, kept in small files on this PC.
+//! Choices, pinned folders and albums, kept in small files on this PC.
 
 use crate::marks::Marks;
 use crate::media::{is_inside, is_same, join};
@@ -43,8 +43,17 @@ pub fn save(path: &str, value: &Json) -> io::Result<()> {
     std::fs::rename(fresh, path)
 }
 
+/// Photos the user gathered under a name. They stay in their folders, the album only knows which ones they are.
+#[derive(Clone)]
+pub struct Album { pub id: u64, pub name: String, pub photos: Arc<Marks> }
+
 pub struct Data {
-    pub folder: String, pub last_folder: Option<String>, pub sort: Sort, pub tile: TileSize, pub pins: Vec<String>, pub favorites: Arc<Marks>, pub turns: Arc<Marks>,
+    pub folder: String, pub last_folder: Option<String>, pub sort: Sort, pub tile: TileSize,
+    /// Whether folders are kept above the photos. Otherwise they are among them, by the day they were created.
+    pub folders_on_top: bool,
+    pub pins: Vec<String>, pub favorites: Arc<Marks>, pub turns: Arc<Marks>,
+    /// The newest one first.
+    pub albums: Vec<Album>,
     /// How loud videos are, from 0 to 1.
     pub volume: f32, pub muted: bool,
 }
@@ -58,24 +67,57 @@ impl Data {
         std::fs::create_dir_all(&folder)?;
         let settings = load(&join(&folder, "settings.json")).unwrap_or(Json::Null);
         let named = |name: &str| settings.get(name).text().unwrap_or("").to_owned();
-        Ok(Data {
+        let mut data = Data {
             last_folder: settings.get("LastFolder").text().map(str::to_owned),
             sort: Sort::ALL.into_iter().find(|sort| sort.name() == named("Sort")).unwrap_or(Sort::Newest),
             tile: TileSize::ALL.into_iter().find(|size| size.name() == named("TileSize")).unwrap_or(TileSize::Medium),
+            folders_on_top: !matches!(settings.get("FoldersOnTop"), Json::Bool(false)),
             pins: pins(&folder).unwrap_or_default(),
             favorites: Arc::new(Marks::open(join(&folder, "favorites.json"))),
             turns: Arc::new(Marks::open(join(&folder, "turns.json"))),
             volume: (settings.get("Volume").whole().unwrap_or(100) as f32 / 100.0).clamp(0.0, 1.0),
             muted: matches!(settings.get("Muted"), Json::Bool(true)),
+            albums: Vec::new(),
             folder,
-        })
+        };
+        data.read_albums();
+        Ok(data)
     }
+
+    /// Finds out which albums there are now. Another window may have made or changed some.
+    pub fn read_albums(&mut self) {
+        let folder = join(&self.folder, "albums");
+        let mut ids: Vec<u64> = std::fs::read_dir(&folder).into_iter().flatten().flatten().filter_map(|file| file.file_name().to_str()?.strip_suffix(".json")?.parse().ok()).collect();
+        ids.sort_by(|a, b| b.cmp(a));
+        self.albums = ids.into_iter().map(|id| {
+            let photos = match self.album(id) { Some(known) => { known.photos.look_again(); known.photos.clone() } None => Arc::new(Marks::open(join(&folder, &format!("{id}.json")))) };
+            Album { id, name: photos.name().unwrap_or("Album".into()), photos }
+        }).collect();
+    }
+
+    pub fn album(&self, id: u64) -> Option<&Album> { self.albums.iter().find(|album| album.id == id) }
+
+    /// Makes an empty album. Its number says when that was, which also keeps albums in order.
+    pub fn add_album(&mut self, name: &str) -> io::Result<u64> {
+        let folder = join(&self.folder, "albums");
+        std::fs::create_dir_all(&folder)?;
+        let mut id = time::now() as u64;
+        while crate::media::exists(&join(&folder, &format!("{id}.json"))) { id += 1; }
+        Marks::begin(join(&folder, &format!("{id}.json")), name)?;
+        self.read_albums();
+        Ok(id)
+    }
+
+    /// Everything that remembers photos by their paths.
+    fn marks(&self) -> impl Iterator<Item = &Arc<Marks>> { [&self.favorites, &self.turns].into_iter().chain(self.albums.iter().map(|album| &album.photos)) }
+    pub fn all_marks(&self) -> Vec<Arc<Marks>> { self.marks().cloned().collect() }
 
     pub fn save_settings(&self) {
         let value = Json::Object(vec![
             ("LastFolder".into(), self.last_folder.clone().map_or(Json::Null, Json::Text)),
             ("Sort".into(), Json::Text(self.sort.name().into())),
             ("TileSize".into(), Json::Text(self.tile.name().into())),
+            ("FoldersOnTop".into(), Json::Bool(self.folders_on_top)),
             ("Volume".into(), Json::Whole((self.volume * 100.0).round() as i64)),
             ("Muted".into(), Json::Bool(self.muted)),
         ]);
@@ -91,17 +133,15 @@ impl Data {
         });
     }
 
-    /// Hearts, turns and pins go along when files or folders get another path.
+    /// Hearts, turns, albums and pins go along when files or folders get another path.
     pub fn moved(&mut self, moves: &[Move]) {
-        self.report(self.favorites.moved(moves));
-        self.report(self.turns.moved(moves));
+        for marks in self.marks() { self.report(marks.moved(moves)); }
         if !self.pins.iter().any(|pin| moves.iter().any(|one| followed(pin, one).is_some())) { return; }
         self.change_pins(|pins| for one in moves { for pin in pins.iter_mut() { if let Some(now) = followed(pin, one) { *pin = now; } } });
     }
 
     pub fn removed(&mut self, paths: &[String]) {
-        self.report(self.favorites.removed(paths));
-        self.report(self.turns.removed(paths));
+        for marks in self.marks() { self.report(marks.removed(paths)); }
         let gone = |pin: &String| paths.iter().any(|path| is_same(pin, path) || is_inside(pin, path));
         if self.pins.iter().any(gone) { self.change_pins(|pins| pins.retain(|pin| !gone(pin))); }
     }
@@ -115,7 +155,7 @@ impl Data {
         if let Err(error) = save(&join(&self.folder, "pins.json"), &value) { self.log(&format!("Saving the pinned folders failed: {error}")); }
     }
 
-    fn report(&self, result: io::Result<()>) { if let Err(error) = result { self.log(&format!("Saving the favorites failed: {error}")); } }
+    fn report(&self, result: io::Result<()>) { if let Err(error) = result { self.log(&format!("Saving favorites or albums failed: {error}")); } }
 
     pub fn log(&self, message: &str) { log(&self.folder, message); }
 }
@@ -157,13 +197,13 @@ mod tests {
         one.pin("d:", false);
         assert_eq!(open().pins.join("|"), r"C:\Pictures\Trips", "a deleted folder isn't pinned any more");
         (one.sort, one.tile, one.last_folder) = (Sort::Size, TileSize::Large, Some("C:\\ışık".into()));
-        (one.volume, one.muted) = (0.35, true);
+        (one.volume, one.muted, one.folders_on_top) = (0.35, true, false);
         one.save_settings();
         let after = open();
         assert_eq!((after.sort, after.tile, after.last_folder.as_deref()), (Sort::Size, TileSize::Large, Some("C:\\ışık")));
-        assert_eq!((after.volume, after.muted), (0.35, true));
+        assert_eq!((after.volume, after.muted, after.folders_on_top), (0.35, true, false));
         // As the first version wrote them.
         std::fs::write(join(&work, "settings.json"), "{\r\n  \"LastFolder\": \"C:\\\\Users\",\r\n  \"Sort\": \"Oldest\",\r\n  \"TileSize\": \"Small\"\r\n}").unwrap();
-        assert_eq!((open().sort, open().tile, open().volume, open().muted), (Sort::Oldest, TileSize::Small, 1.0, false));
+        assert_eq!((open().sort, open().tile, open().volume, open().muted, open().folders_on_top), (Sort::Oldest, TileSize::Small, 1.0, false, true));
     }
 }

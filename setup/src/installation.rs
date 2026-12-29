@@ -29,7 +29,7 @@ pub struct Places {
     pub folder: PathBuf,
     pub desktop: PathBuf,
     pub start_menu: PathBuf,
-    /// What the app itself remembers: favorites, turned photos, pinned folders, settings and log. Installing never touches it.
+    /// What the app itself remembers: favorites, albums, turned photos, pinned folders, settings and log. Installing never touches it.
     pub data: PathBuf,
     /// The entry in Windows' list of installed apps.
     pub key: String,
@@ -81,6 +81,12 @@ impl Installation {
     pub fn is_chosen(&self) -> bool { !is_same(&self.folder, &self.first) }
     pub fn is_suggested(&self) -> bool { is_same(&self.folder, &self.places.folder) }
     pub fn app(&self) -> PathBuf { self.folder.join(APP) }
+
+    /// Opens the app. One that was installed for a trial keeps to the trial's own data.
+    pub fn launch(&self) -> bool {
+        if Places::usual().is_some_and(|usual| usual.data == self.places.data) { return kit::system::open(&self.app().display().to_string()); }
+        std::process::Command::new(self.app()).arg("--data").arg(&self.places.data).spawn().is_ok()
+    }
 
     /// The app is on this PC, and installing takes it to another folder.
     pub fn moves(&self) -> bool { home(&self.places).is_some_and(|home| !is_same(&home, &self.folder)) }
@@ -177,7 +183,7 @@ impl Installation {
         Ok(())
     }
 
-    /// With the data, the favorites, turned photos, pinned folders, settings and the log are forgotten, too. Photos and videos always stay.
+    /// With the data, the favorites, albums, turned photos, pinned folders, settings and the log are forgotten, too. Photos and videos always stay.
     pub fn remove(&self, with_data: bool) -> Result<()> {
         require_closed(&self.folder)?;
         clear_leftovers();
@@ -190,8 +196,8 @@ impl Installation {
     }
 
     fn forget(&self) -> Result<()> {
-        let backup = self.places.data.join("backup");
-        for (folder, is_data) in [(&backup, is_backup as fn(&str) -> bool), (&self.places.data, is_data)] {
+        let (backup, albums) = (self.places.data.join("backup"), self.places.data.join("albums"));
+        for (folder, is_data) in [(&backup, is_backup as fn(&str) -> bool), (&albums.join("backup"), is_album_backup), (&albums, is_album), (&self.places.data, is_data)] {
             for file in fs::read_dir(folder).into_iter().flatten().flatten() { if is_data(&file.file_name().to_string_lossy()) { discard(&file.path())?; } }
             delete_if_empty(folder)?;
         }
@@ -201,13 +207,23 @@ impl Installation {
 
 /// Whether the app wrote a file of this name into its data folder. Each may also be there as it was before the last change, or as it was found damaged.
 fn is_data(name: &str) -> bool {
-    name == "log.txt" || ["favorites.json", "turns.json", "pins.json", "settings.json"].iter().any(|file| name.strip_prefix(file).is_some_and(|rest| matches!(rest, "" | ".bak" | ".new") || rest.starts_with(".damaged-")))
+    name == "log.txt" || ["favorites", "turns", "pins", "settings"].iter().any(|file| name.strip_prefix(file).is_some_and(is_state))
 }
+
+/// What follows the name of a file with data.
+fn is_state(rest: &str) -> bool { rest.strip_prefix(".json").is_some_and(|rest| matches!(rest, "" | ".bak" | ".new") || rest.starts_with(".damaged-")) }
+
+/// Albums have numbers for names.
+fn after_number(name: &str) -> Option<&str> { let rest = name.trim_start_matches(|letter: char| letter.is_ascii_digit()); (rest.len() < name.len()).then_some(rest) }
+fn is_album(name: &str) -> bool { after_number(name).is_some_and(is_state) }
+fn is_album_backup(name: &str) -> bool { after_number(name).and_then(|rest| rest.strip_prefix('-')).is_some_and(is_day) }
 
 /// The states the app keeps for some days, such as favorites-2026-12-30.json.
 fn is_backup(name: &str) -> bool {
-    ["favorites-", "turns-"].iter().any(|start| name.strip_prefix(start).and_then(|rest| rest.strip_suffix(".json")).is_some_and(|day| day.len() == 10 && day.chars().all(|letter| letter.is_ascii_digit() || letter == '-')))
+    ["favorites-", "turns-"].iter().any(|start| name.strip_prefix(start).is_some_and(is_day))
 }
+
+fn is_day(rest: &str) -> bool { rest.strip_suffix(".json").is_some_and(|day| day.len() == 10 && day.chars().all(|letter| letter.is_ascii_digit() || letter == '-')) }
 
 /// Where the app is now, even if an installation or removal was cut short there. None if it isn't on this PC.
 fn home(places: &Places) -> Option<PathBuf> {

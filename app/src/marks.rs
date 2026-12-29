@@ -1,4 +1,4 @@
-//! The hearts, and which photos the user turned. Both are kept in small files of the app, so the photos themselves are never changed.
+//! The hearts, which photos the user turned, and what is in an album. Each is kept in a small file of the app, so the photos themselves are never changed.
 //! Besides its path, a photo is known by its size and exact time, which finds it again after another program moved or renamed it.
 
 use crate::data::{Move, followed, save};
@@ -23,6 +23,8 @@ pub struct Entry {
 
 #[derive(Default)]
 struct Inner {
+    /// Only an album has one.
+    name: Option<String>,
     entries: Vec<Entry>, by_path: HashMap<String, usize>, stamp: Option<SystemTime>,
     /// The file is there, but another program doesn't let it be read. Writing now would lose what is in it.
     locked: bool,
@@ -36,6 +38,24 @@ impl Marks {
         marks.read(&mut marks.inner.lock().unwrap());
         marks
     }
+
+    /// Begins a new album.
+    pub fn begin(path: String, name: &str) -> io::Result<Marks> {
+        let marks = Marks { path, inner: Default::default() };
+        marks.rename(name)?;
+        Ok(marks)
+    }
+
+    pub fn name(&self) -> Option<String> { self.inner.lock().unwrap().name.clone() }
+    pub fn rename(&self, name: &str) -> io::Result<()> { self.change(|inner| { inner.name = Some(name.to_owned()); true }) }
+
+    /// Forgets all of it for good, with the state before the last change, which would otherwise take over.
+    pub fn discard(&self) -> io::Result<()> { let _ = std::fs::remove_file(self.spare()); std::fs::remove_file(&self.path) }
+
+    /// Another window may have changed them in the meantime.
+    pub fn look_again(&self) { let mut inner = self.inner.lock().unwrap(); if self.stamp() != inner.stamp { self.read(&mut inner); } }
+
+    pub fn has(&self, path: &str) -> bool { self.inner.lock().unwrap().by_path.contains_key(&key(path)) }
 
     pub fn count(&self) -> usize { self.inner.lock().unwrap().entries.len() }
     pub fn all(&self) -> Vec<Entry> { self.inner.lock().unwrap().entries.clone() }
@@ -118,7 +138,9 @@ impl Marks {
     pub fn recognize(&self, shots: &[Shot]) -> bool {
         let mut guard = self.inner.lock().unwrap();
         let inner = &mut *guard;
-        if inner.entries.is_empty() { return false; }
+        // What another window did in the meantime must not be written over.
+        if self.stamp() != inner.stamp { self.read(inner); }
+        if inner.locked || inner.entries.is_empty() { return false; }
         let mut known: HashMap<(u64, Ticks), Vec<usize>> = HashMap::new();
         for (i, entry) in inner.entries.iter().enumerate() { known.entry((entry.size, entry.modified)).or_default().push(i); }
         let mut found: Vec<(usize, Vec<String>)> = Vec::new();
@@ -141,9 +163,12 @@ impl Marks {
 
     fn change(&self, what: impl FnOnce(&mut Inner) -> bool) -> io::Result<()> {
         let mut inner = self.inner.lock().unwrap();
+        let named = inner.name.is_some();
         // Another window may have changed them in the meantime.
         if inner.locked || self.stamp() != inner.stamp { self.read(&mut inner); }
         if inner.locked { return Err(io::ErrorKind::ResourceBusy.into()); }
+        // Or deleted the whole album.
+        if named && inner.name.is_none() { return Err(io::ErrorKind::NotFound.into()); }
         if !what(&mut inner) { return Ok(()); }
         inner.index();
         self.write(&mut inner).inspect_err(|_| self.read(&mut inner))
@@ -158,25 +183,26 @@ impl Marks {
         let spare = || std::fs::read(self.spare()).ok().and_then(|text| entries(&text)).unwrap_or_default();
         inner.locked = false;
         match std::fs::read(&self.path) {
-            Ok(text) => inner.entries = entries(&text).unwrap_or_else(|| {
+            Ok(text) => (inner.name, inner.entries) = entries(&text).unwrap_or_else(|| {
                 // Never written over: it may still be possible to save what is in it.
                 let _ = std::fs::copy(&self.path, format!("{}.damaged-{}", self.path, time::now()));
                 spare()
             }),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => inner.entries = spare(),
-            Err(_) => { inner.locked = true; if inner.entries.is_empty() { inner.entries = spare(); } }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (inner.name, inner.entries) = spare(),
+            Err(_) => { inner.locked = true; if inner.entries.is_empty() { (inner.name, inner.entries) = spare(); } }
         }
         inner.stamp = self.stamp();
         inner.index();
     }
 
     fn write(&self, inner: &mut Inner) -> io::Result<()> {
-        let list = inner.entries.iter().map(|entry| Json::Object([
+        let list = Json::List(inner.entries.iter().map(|entry| Json::Object([
             ("Files".into(), Json::List(entry.files.iter().cloned().map(Json::Text).collect())), ("Size".into(), Json::Whole(entry.size as i64)),
             ("ModifiedUtc".into(), Json::Text(time::write(entry.modified))), ("AddedUtc".into(), Json::Text(time::write(entry.added))),
-        ].into_iter().chain((entry.turn > 0).then(|| ("Turn".into(), Json::Whole(entry.turn as i64 * 90)))).collect())).collect();
+        ].into_iter().chain((entry.turn > 0).then(|| ("Turn".into(), Json::Whole(entry.turn as i64 * 90)))).collect())).collect());
+        let all = match &inner.name { Some(name) => Json::Object(vec![("Name".into(), Json::Text(name.clone())), ("Photos".into(), list)]), None => list };
         self.keep();
-        save(&self.path, &Json::List(list))?;
+        save(&self.path, &all)?;
         inner.stamp = self.stamp();
         Ok(())
     }
@@ -199,15 +225,18 @@ impl Marks {
 /// How many days can be gone back.
 const DAYS: usize = 10;
 
-/// What such a file says. None if it is damaged.
-fn entries(text: &[u8]) -> Option<Vec<Entry>> {
-    Some(Json::read(str::from_utf8(text).ok()?)?.list()?.iter().map(|entry| Entry {
+/// What such a file says, with the name if it is an album. None if it is damaged.
+fn entries(text: &[u8]) -> Option<(Option<String>, Vec<Entry>)> {
+    let all = Json::read(str::from_utf8(text).ok()?)?;
+    let name = all.get("Name").text().map(str::to_owned);
+    let list = if name.is_some() { all.get("Photos") } else { &all };
+    Some((name, list.list()?.iter().map(|entry| Entry {
         files: entry.get("Files").list().unwrap_or_default().iter().filter_map(|file| file.text().map(str::to_owned)).collect(),
         size: entry.get("Size").whole().unwrap_or(0) as u64,
         modified: entry.get("ModifiedUtc").text().and_then(time::read).unwrap_or(0),
         added: entry.get("AddedUtc").text().and_then(time::read).unwrap_or(0),
         turn: (entry.get("Turn").whole().unwrap_or(0) / 90).rem_euclid(4) as u8,
-    }).filter(|entry| !entry.files.is_empty()).collect())
+    }).filter(|entry| !entry.files.is_empty()).collect()))
 }
 
 impl Entry {
@@ -230,7 +259,7 @@ fn has_left(old: &str, now: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::{describe, group, list, list_favorites};
+    use crate::media::{describe, group, list, list_marked};
     use crate::samples::{put, scratch};
     use std::sync::atomic::AtomicBool;
 
@@ -249,7 +278,7 @@ mod tests {
         assert_eq!((hearts.count_in(&folder), hearts.count_in(&join(&folder, "deep"))), (2, 1), "favorites in a folder include those further inside");
 
         std::fs::remove_file(&jpeg).unwrap();
-        assert_eq!(list_favorites(&hearts, &AtomicBool::new(false)).shots.len(), 2, "without its JPEG, the RAW file is still a favorite");
+        assert_eq!(list_marked(&hearts, &AtomicBool::new(false)).shots.len(), 2, "without its JPEG, the RAW file is still a favorite");
 
         let elsewhere = join(&work, "elsewhere");
         std::fs::create_dir_all(&elsewhere).unwrap();
@@ -272,7 +301,7 @@ mod tests {
         hearts.set(&[&shot(&[&d])], true).unwrap();
         assert_eq!(Marks::open(store.clone()).count(), 4, "two windows don't undo each other's favorites");
         std::fs::remove_file(&c).unwrap();
-        assert_eq!(list_favorites(&hearts, &AtomicBool::new(false)).missing, 1, "a favorite whose file is gone is counted as missing");
+        assert_eq!(list_marked(&hearts, &AtomicBool::new(false)).missing, 1, "a favorite whose file is gone is counted as missing");
         assert_eq!(hearts.forget_missing().unwrap(), 1, "and can be forgotten");
         hearts.set(&[&group(vec![describe(&d).unwrap()])[0]], false).unwrap();
         assert_eq!(Marks::open(store.clone()).count(), 2, "a heart can be taken away");
@@ -291,6 +320,35 @@ mod tests {
         std::fs::write(&store, "{ broken").unwrap();
         assert_eq!(Marks::open(store.clone()).count(), 3, "with a damaged file, the state before the last change takes over");
         assert_eq!(std::fs::read_dir(&work).unwrap().flatten().filter(|file| file.file_name().to_string_lossy().starts_with("favorites.json.damaged-")).count(), 1, "and the damaged one is kept");
+    }
+
+    #[test]
+    fn albums_have_names() {
+        let work = scratch("named");
+        let store = join(&work, "7.json");
+        let shot = |name: &str| -> Shot { vec![describe(&put(&work, name, None, None)).unwrap()] };
+        let (a, b) = (shot("a.jpg"), shot("b.jpg"));
+        let one = Marks::begin(store.clone(), "Kyoto, \"ışık\"").unwrap();
+        let other = Marks::open(store.clone());
+        one.set(&[&a], true).unwrap();
+        other.set(&[&b], true).unwrap();
+        other.rename("Japan").unwrap();
+        one.look_again();
+        assert_eq!((one.name().as_deref(), one.count(), one.has(&a[0].path.to_uppercase()), one.has("C:\\else.jpg")), (Some("Japan"), 2, true, false), "two windows can use the same album");
+
+        // A file is moved by another program, while the two windows know different things.
+        let c = shot("c.jpg");
+        one.set(&[&c], true).unwrap();
+        let moved = join(&work, "elsewhere\\a.jpg");
+        std::fs::create_dir_all(join(&work, "elsewhere")).unwrap();
+        std::fs::rename(&a[0].path, &moved).unwrap();
+        assert!(other.recognize(&list(&join(&work, "elsewhere")).unwrap().shots));
+        let now = Marks::open(store.clone());
+        assert!(now.count() == 3 && now.has(&moved) && now.has(&c[0].path), "finding a photo again doesn't undo what the other window did");
+
+        one.discard().unwrap();
+        assert!(other.set(&[&a], false).is_err() && !other.recognize(&list(&work).unwrap().shots) && !exists(&store), "a deleted album doesn't come back");
+        assert_eq!((Marks::open(store.clone()).name(), Marks::open(store).count()), (None, 0));
     }
 
     #[test]

@@ -36,13 +36,29 @@ fn speed(distance: f32) -> f32 {
 #[derive(Clone, PartialEq, Debug)]
 pub enum Command {
     View, Favorite, Turn(u8), Cut, Copy, MoveTo, CopyTo, Rename, CopyPath, GoToFolder, OpenOutside, Reveal, Delete,
-    OpenNode(u32), Pin(String), RevealFolder(String), Paste, NewFolder, Reload,
+    OpenNode(u32), Pin(String), RevealFolder(String), Paste, NewFolder, Reload, SelectAll,
+    /// Asks which album. The next two say whether they are about what the menu was opened on, see `targets`.
+    AddToAlbum, PutInto(u64, bool),
+    /// Without that, only what is ticked is put into it.
+    NewAlbum(Option<bool>),
+    TakeOut, OpenAlbum(u64), RenameAlbum(u64), DeleteAlbum(u64),
 }
 
 /// A line of a menu. Without a command it only separates.
 pub struct Item { pub label: String, pub keys: &'static str, pub command: Option<Command>, pub enabled: bool }
 
-pub struct Menu { pub at: (f32, f32), pub items: Vec<Item>, pub chosen: Option<usize> }
+impl Item {
+    pub fn line() -> Item { Item { label: String::new(), keys: "", command: None, enabled: false } }
+    pub fn height(&self) -> f32 { if self.command.is_some() { 30.0 } else { 9.0 } }
+}
+
+/// How far a menu is scrolled, and how far it can be. Only one with many albums is higher than the window.
+pub struct Menu { pub at: (f32, f32), pub items: Vec<Item>, pub chosen: Option<usize>, pub from: f32, pub most: f32 }
+
+impl Menu {
+    pub fn new(at: (f32, f32), items: Vec<Item>) -> Menu { Menu { at, items, chosen: None, from: 0.0, most: 0.0 } }
+    pub fn height(&self) -> f32 { self.items.iter().map(Item::height).sum::<f32>() + 10.0 }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Button { Left, Right, Middle, Back, Forward }
@@ -88,7 +104,7 @@ impl App {
                 self.grab = None;
                 self.hide_tip();
                 let load = self.load_of(photo);
-                self.after.push(AfterEvent::Drag(load));
+                self.after.push(AfterEvent::Drag { paths: load, may_move: !matches!(self.scope, Scope::Album(_)) });
             }
             Some(Grab::Thumb(pane, from, at)) => {
                 let scroll = &mut self.scrolls[pane as usize];
@@ -220,7 +236,7 @@ impl App {
     /// The part of the window at this place that has more to show.
     fn pane_at(&self, (x, y): (f32, f32)) -> Option<Pane> {
         if self.large.open && self.large.stage.contains(x, y) { return None; }
-        [Pane::Sheet, Pane::Tree, Pane::Info].into_iter().find(|&pane| { let scroll = &self.scrolls[pane as usize]; scroll.view.contains(x, y) && scroll.most() > 0.0 })
+        [Pane::Sheet, Pane::Tree, Pane::Info, Pane::Albums].into_iter().find(|&pane| { let scroll = &self.scrolls[pane as usize]; scroll.view.contains(x, y) && scroll.most() > 0.0 })
     }
 
     pub fn wheel(&mut self, x: f32, y: f32, notches: f32, held: Held) {
@@ -229,6 +245,7 @@ impl App {
         self.stop_auto();
         self.dirty = true;
         if self.ask.is_some() { return; }
+        if let Some(menu) = &mut self.menu && menu.most > 0.0 { menu.from = (menu.from - notches * 60.0).clamp(0.0, menu.most); return; }
         self.menu = None;
         if self.large.open && self.large.stage.contains(x, y) {
             let over_sound = self.hit(x, y).is_some_and(|zone| matches!(zone.act, Act::Volume | Act::Mute));
@@ -294,11 +311,21 @@ impl App {
             Act::Expand(id) => self.toggle_node(id),
             Act::Forget => self.forget_missing(),
             Act::NewFolder => self.ask_new_folder(),
+            Act::NewAlbum => self.command(Command::NewAlbum(None), false),
+            Act::Albums => { let at = self.zone(&act).map_or((0.0, 0.0), |zone| (zone.rect.right() + 6.0, zone.rect.y)); self.list_albums(at); }
+            Act::SelectAll => self.command(Command::SelectAll, false),
+            Act::AddToAlbum => {
+                let button = self.zone(&act).map_or((0.0, 0.0), |zone| (zone.rect.x, zone.rect.y));
+                self.choose_album(false, button);
+                if let Some(menu) = &mut self.menu { menu.at.1 -= menu.height() + 6.0; }
+            }
+            Act::TakeOut => self.take_out(false),
             Act::Search => { self.focus = Focus::Search; self.search.select_all(); self.start_blinking(); }
             Act::Reload => self.reload(),
             Act::Show(show) => { self.show = show; self.filter(false); }
             Act::Sort(sort) => self.set_sort(sort),
             Act::Size(size) => self.set_tile_size(size),
+            Act::FoldersOnTop => self.set_folders_on_top(!self.data.folders_on_top),
             Act::Tile(tile) => { self.choose(tile, true); self.view(); }
             Act::Tick(photo) => self.toggle_by_hand(photo),
             Act::Love(photo) => { let favorite = !self.photos[photo].favorite; self.set_favorite(&[photo], favorite); }
@@ -328,17 +355,21 @@ impl App {
             Act::LargeSelect => if let Some(photo) = self.chosen() { self.toggle(photo); }
             Act::Play | Act::FilmButton => self.play_or_pause(),
             Act::Mute => self.mute(),
+            Act::Update => self.ask_to_update(),
             Act::AskMain => self.answer(true),
             Act::AskSide => self.answer(false),
             Act::Menu(at) => {
                 let command = self.menu.as_ref().and_then(|menu| menu.items.get(at)).filter(|item| item.enabled).and_then(|item| item.command.clone());
-                if let Some(command) = command { self.menu = None; self.command(command, true); }
+                if let Some(command) = command {
+                    let place = self.menu.take().map_or((0.0, 0.0), |menu| menu.at);
+                    if command == Command::AddToAlbum { self.choose_album(true, place) } else { self.command(command, true) }
+                }
             }
             Act::Sheet | Act::InfoPicture | Act::Stage | Act::FilmBar | Act::Seek | Act::Volume | Act::AskPage | Act::AskField | Act::MenuPage | Act::Thumb(_) | Act::Track(_) | Act::Pane(_) => {}
         }
     }
 
-    fn command(&mut self, command: Command, menu: bool) {
+    pub fn command(&mut self, command: Command, menu: bool) {
         match command {
             Command::View => self.view(),
             Command::Favorite => self.favorite_targets(menu),
@@ -359,6 +390,14 @@ impl App {
             Command::Paste => self.paste(),
             Command::NewFolder => self.ask_new_folder(),
             Command::Reload => self.reload(),
+            Command::SelectAll => { let all = self.folder_tiles..self.tiles.len(); self.select(all, true); }
+            Command::AddToAlbum => { let place = self.place_of_menu(); self.choose_album(menu, place); }
+            Command::PutInto(album, menu) => { let shots = self.shots(&self.targets(menu)); self.put_into(album, shots); }
+            Command::NewAlbum(menu) => { let shots = self.shots(&menu.map_or_else(|| self.ticked(), |menu| self.targets(menu))); self.ask_new_album(shots); }
+            Command::TakeOut => self.take_out(menu),
+            Command::OpenAlbum(id) => self.open_scope(Scope::Album(id)),
+            Command::RenameAlbum(id) => self.ask_rename_album(id),
+            Command::DeleteAlbum(id) => self.ask_delete_album(id),
         }
     }
 
@@ -367,7 +406,8 @@ impl App {
     fn open_menu(&mut self, act: &Act, at: (f32, f32)) {
         if self.ask.is_some() { return; }
         fn item(label: impl Into<String>, keys: &'static str, command: Command) -> Item { Item { label: label.into(), keys, command: Some(command), enabled: true } }
-        let line = || Item { label: String::new(), keys: "", command: None, enabled: false };
+        let line = Item::line;
+        let in_album = matches!(self.scope, Scope::Album(_));
         let when = |enabled: bool, item: Item| Item { enabled, ..item };
         let items = match act {
             Act::Tile(tile @ Tile::Folder(i)) => {
@@ -384,18 +424,24 @@ impl App {
                 let all = photos.iter().all(|&i| self.photos[i].favorite);
                 let mut items = vec![
                     if self.large.open { item("Close preview", "Esc", Command::View) } else { item("View large", "Enter", Command::View) },
-                    item(if all { "Remove from favorites" } else { "Add to favorites" }, "F", Command::Favorite), line(),
+                    item(if all { "Remove from favorites" } else { "Add to favorites" }, "F", Command::Favorite), item("Add to album", "A", Command::AddToAlbum)];
+                if in_album { items.push(item("Remove from album", "Del", Command::TakeOut)); }
+                items.extend([line(),
                     item("Turn left", "Shift+R", Command::Turn(3)), item("Turn right", "R", Command::Turn(1)), line(),
                     item("Cut", "Ctrl+X", Command::Cut), item("Copy", "Ctrl+C", Command::Copy), item("Move to", "", Command::MoveTo), item("Copy to", "", Command::CopyTo), line(),
-                    item("Rename", "F2", Command::Rename), item("Copy path", "Ctrl+Shift+C", Command::CopyPath)];
+                    item("Rename", "F2", Command::Rename), item("Copy path", "Ctrl+Shift+C", Command::CopyPath)]);
                 if self.scope != Scope::Folder { items.push(item("Go to its folder", "", Command::GoToFolder)); }
-                items.extend([when(photos.len() == 1, item("Open with Windows", "", Command::OpenOutside)), item("Show in File Explorer", "", Command::Reveal), line(), item("Delete", "Del", Command::Delete)]);
+                items.extend([when(photos.len() == 1, item("Open with Windows", "", Command::OpenOutside)), item("Show in File Explorer", "", Command::Reveal), line(),
+                    if in_album { item(if photos.len() == 1 { "Delete the photo" } else { "Delete the photos" }, "", Command::Delete) } else { item("Delete", "Del", Command::Delete) }]);
                 items
             }
             Act::Node(id) | Act::Expand(id) => {
                 let Some(folder) = self.folder_of(act) else { return };
                 vec![item("Open", "", Command::OpenNode(*id)), item(self.pin_text(&folder), "", Command::Pin(folder.clone())), item("Show in File Explorer", "", Command::RevealFolder(folder))]
             }
+            Act::Scope(Scope::Album(id)) => vec![item("Open", "", Command::OpenAlbum(*id)), item("Rename", "", Command::RenameAlbum(*id)), line(), item("Delete the album", "", Command::DeleteAlbum(*id))],
+            Act::Sheet | Act::Pane(Pane::Sheet) if let Scope::Album(id) = self.scope => vec![when(self.can_paste(), item("Paste", "Ctrl+V", Command::Paste)), when(!self.tiles.is_empty(), item("Select all", "Ctrl+A", Command::SelectAll)),
+                item("Reload", "F5", Command::Reload), line(), item("Rename the album", "", Command::RenameAlbum(id)), item("Delete the album", "", Command::DeleteAlbum(id))],
             Act::Sheet | Act::Pane(Pane::Sheet) => {
                 let here = self.scope != Scope::Favorites && !self.folder.is_empty();
                 vec![when(self.can_paste(), item("Paste", "Ctrl+V", Command::Paste)), when(here, item("New folder", "Ctrl+Shift+N", Command::NewFolder)),
@@ -405,7 +451,7 @@ impl App {
             _ => return,
         };
         self.focus = Focus::Sheet;
-        self.menu = Some(Menu { at, items, chosen: None });
+        self.menu = Some(Menu::new(at, items));
         self.dirty = true;
     }
 
@@ -413,10 +459,16 @@ impl App {
 
     /// The menu of what is chosen, for the keyboard.
     fn open_menu_here(&mut self) {
+        let place = self.place_of_menu();
+        self.open_menu(&self.current.map_or(Act::Sheet, Act::Tile), place);
+        self.menu_step(1);
+    }
+
+    /// Where a menu opens that isn't opened with the mouse.
+    fn place_of_menu(&self) -> (f32, f32) {
         let act = self.current.map_or(Act::Sheet, Act::Tile);
         let place = if self.large.open { self.large.stage } else { self.zone(&act).map_or(self.scrolls[Pane::Sheet as usize].view, |zone| zone.rect) };
-        self.open_menu(&act, (place.x + place.w.min(400.0) / 2.0, place.y + place.h.min(300.0) / 2.0));
-        self.menu_step(1);
+        (place.x + place.w.min(400.0) / 2.0, place.y + place.h.min(300.0) / 2.0)
     }
 
     fn menu_step(&mut self, by: isize) {
@@ -426,6 +478,10 @@ impl App {
         for _ in 0..count {
             at = (at + by).rem_euclid(count);
             if menu.items[at as usize].enabled { menu.chosen = Some(at as usize); break; }
+        }
+        if let Some(at) = menu.chosen {
+            let (y, view) = (menu.items[..at].iter().map(Item::height).sum::<f32>(), menu.height() - 10.0 - menu.most);
+            menu.from = menu.from.min(y).max(y + menu.items[at].height() - view).clamp(0.0, menu.most);
         }
         self.dirty = true;
     }
@@ -445,13 +501,17 @@ impl App {
                 VK_ESCAPE | VK_MENU | VK_F10 => self.menu = None,
                 VK_UP => self.menu_step(-1),
                 VK_DOWN | VK_TAB => self.menu_step(1),
-                VK_RETURN | VK_SPACE => if let Some(at) = self.menu.as_ref().and_then(|menu| menu.chosen) { self.run(Act::Menu(at)); }
+                VK_RETURN | VK_SPACE => if let Some(at) = self.menu.as_ref().and_then(|menu| menu.chosen) {
+                    self.run(Act::Menu(at));
+                    // One menu can lead to another.
+                    if self.menu.is_some() { self.menu_step(1); }
+                }
                 _ => {}
             }
             return true;
         }
         if key == VK_TAB && !ctrl && !alt { self.move_focus(if shift { -1 } else { 1 }); return true; }
-        if let Focus::Zone(act) = self.focus.clone() && matches!(key, VK_RETURN | VK_SPACE) && !ctrl && !alt { self.run(act); return true; }
+        if let Focus::Zone(act) = self.focus.clone() && matches!(key, VK_RETURN | VK_SPACE) && !ctrl && !alt { self.run(act); if self.menu.is_some() { self.menu_step(1); } return true; }
         if self.ask.is_some() { return self.ask_key(key, ctrl, shift); }
         if self.focus == Focus::Search && !alt { return self.search_key(key, ctrl, shift); }
         match key {
@@ -480,7 +540,7 @@ impl App {
         // The arrows belong to the photos again.
         if matches!(key, VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END) { self.focus = Focus::Sheet; }
         match key {
-            VK_A if ctrl => { let all = self.folder_tiles..self.tiles.len(); self.select(all, true); }
+            VK_A if ctrl => self.command(Command::SelectAll, false),
             VK_C if ctrl => if shift { self.copy_path(false) } else { self.copy(false, false) },
             VK_X if ctrl => self.copy(true, false),
             _ if ctrl => return false,
@@ -493,10 +553,12 @@ impl App {
             VK_HOME if !large => if let Some(&tile) = self.tiles.first() { self.choose(tile, true); },
             VK_END if !large => if let Some(&tile) = self.tiles.last() { self.choose(tile, true); },
             VK_F => self.favorite_targets(false),
+            VK_A => { self.command(Command::AddToAlbum, false); if self.menu.is_some() { self.menu_step(1); } }
             VK_R => { let photos = self.targets(false); self.turn(&photos, if shift { 3 } else { 1 }); }
             VK_M if large && self.large.film_path.is_some() => self.mute(),
             VK_F2 => self.ask_rename(),
-            VK_DELETE => self.ask_delete(false),
+            // In an album, the files are only deleted with the menu.
+            VK_DELETE => if matches!(self.scope, Scope::Album(_)) { self.take_out(false) } else { self.ask_delete(false) },
             VK_SPACE if large && self.large.film_path.is_some() => self.play_or_pause(),
             VK_SPACE => match self.chosen() { Some(photo) => self.toggle(photo), None => return false },
             VK_RETURN => if large { self.close_large() } else { self.view() },

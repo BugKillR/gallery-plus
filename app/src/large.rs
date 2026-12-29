@@ -158,8 +158,9 @@ impl App {
 
     /// The photo beside the chosen one.
     pub fn beside(&self, by: isize) -> Option<usize> {
-        let at = self.place_of(Tile::Photo(self.chosen()?))?.checked_add_signed(by)?;
-        match self.tiles.get(at) { Some(Tile::Photo(i)) => Some(*i), _ => None }
+        // Folders among the photos are passed over.
+        let mut at = self.place_of(Tile::Photo(self.chosen()?))?;
+        loop { at = at.checked_add_signed(by)?; if let Tile::Photo(i) = *self.tiles.get(at)? { return Some(i); } }
     }
 
     /// The best picture there is of a photo right now.

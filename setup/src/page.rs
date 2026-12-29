@@ -1,7 +1,7 @@
 //! What the setup's window shows. There is one page at a time: a question, the work, and how it went.
 
 use crate::installation::{Installation, Result, Trouble};
-use crate::{File, VERSION};
+use crate::{File, VERSION, wait_for};
 use kit::canvas::font;
 use kit::system::start_com;
 use kit::theme::*;
@@ -19,11 +19,11 @@ pub const SIZE: (f32, f32) = (704.0, 402.0);
 pub enum Act { Change, Reset, Option, Main, Side }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Step { Install, Remove, Open }
+pub enum Step { Install, Update, Remove, Open }
 
 /// What only the window can do.
 #[derive(PartialEq, Eq, Debug)]
-pub enum Wish { ChooseFolder(Option<PathBuf>), Launch(PathBuf), Close }
+pub enum Wish { ChooseFolder(Option<PathBuf>), Launch, Close }
 
 pub struct Page {
     pub installation: Installation,
@@ -37,6 +37,8 @@ pub struct Page {
     pub option: (&'static str, bool, bool),
     pub place: bool,
     work: Option<Work>,
+    /// The app that is closing to be updated.
+    closing: Option<String>,
     pub wish: Option<Wish>,
     pub dirty: bool,
     pub zones: Vec<Zone<Act>>,
@@ -52,12 +54,21 @@ struct Work { step: Step, progress: Arc<AtomicU32>, thread: JoinHandle<Result<bo
 
 impl Page {
     pub fn new(installation: Installation, files: Option<&'static [File]>, version: &'static str) -> Page {
-        let option = if files.is_some() { ("Add a shortcut to the desktop", true, installation.belongs_on_desktop()) } else { ("Also delete favorites, pinned folders and settings", true, false) };
+        let option = if files.is_some() { ("Add a shortcut to the desktop", true, installation.belongs_on_desktop()) } else { ("Also delete favorites, albums, pins and settings", true, false) };
         let mut page = Page {
-            installation, files, version, heading: "", detail: String::new(), main: None, side: "", option, place: false, work: None, wish: None, dirty: true,
+            installation, files, version, heading: "", detail: String::new(), main: None, side: "", option, place: false, work: None, closing: None, wish: None, dirty: true,
             zones: Vec::new(), hot: None, down: None, focus: None, by_keys: false,
         };
-        if page.files.is_some() { page.ask_to_install(); } else { page.show("Remove Gallery+?", "Your photos and videos stay where they are. Your favorites are kept for the next time, unless you tick the box.".into(), Some(("Remove", Step::Remove)), "Cancel", true, false); }
+        if page.files.is_some() { page.ask_to_install(); } else { page.show("Remove Gallery+?", "Your photos and videos stay where they are. Your favorites and albums are kept for the next time, unless you tick the box.".into(), Some(("Remove", Step::Remove)), "Cancel", true, false); }
+        page
+    }
+
+    /// Asked for in the app already, so it begins right away, and opens the app again in the end.
+    pub fn update(installation: Installation, files: Option<&'static [File]>, version: &'static str, app: String) -> Page {
+        let mut page = Page::new(installation, files, version);
+        page.closing = Some(app);
+        page.show("Updating Gallery+", format!("Version {version} is on its way. The app opens again by itself."), None, "Close", false, false);
+        page.start(Step::Update);
         page
     }
 
@@ -67,12 +78,12 @@ impl Page {
     }
 
     fn ask_to_install(&mut self) {
-        const SAFE: &str = "Your favorites and settings stay as they are.";
+        const SAFE: &str = "Your favorites, albums and settings stay as they are.";
         let new = self.version;
         let (detail, main) = match self.installation.installed() {
-            None => ("A photo explorer for your folders, with favorites, pinned folders and film simulation recipes.".into(), "Install"),
+            None => ("A photo explorer for your folders, with favorites, albums, pinned folders and film simulation recipes.".into(), "Install"),
             Some(old) if self.installation.moves() => (format!("Version {new} goes to the new folder, and the app leaves the old one. {SAFE}"), if old == new { "Move" } else { "Update" }),
-            Some(old) if old == new => (format!("Version {new} is already on this PC. Installing it again repairs it and keeps your favorites and settings."), "Install again"),
+            Some(old) if old == new => (format!("Version {new} is already on this PC. Installing it again repairs it and keeps your favorites, albums and settings."), "Install again"),
             Some(old) => (format!("You have version {old}. This one is {new}. {SAFE}"), "Update"),
         };
         self.show("Gallery+", detail, Some((main, Step::Install)), "Cancel", true, true);
@@ -104,12 +115,13 @@ impl Page {
     }
 
     fn start(&mut self, step: Step) {
-        if step == Step::Open { self.wish = Some(Wish::Launch(self.installation.app())); return; }
+        if step == Step::Open { self.wish = Some(Wish::Launch); return; }
         let (installation, ticked, files, version, progress) = (self.installation.clone(), self.option.2, self.files, self.version, Arc::new(AtomicU32::new(0)));
-        let done = progress.clone();
+        let (done, closing) = (progress.clone(), self.closing.take());
         let thread = std::thread::spawn(move || {
             start_com();
-            let Some(files) = files.filter(|_| step == Step::Install) else { return installation.remove(ticked).map(|()| false) };
+            if let Some(app) = closing { wait_for(&app); }
+            let Some(files) = files.filter(|_| step != Step::Remove) else { return installation.remove(ticked).map(|()| false) };
             installation.install(files, version, &|part| done.store((part * 1000.0) as u32, Ordering::Relaxed))?;
             // Protection against ransomware, for one, keeps unknown programs off the desktop. The app is installed all the same.
             Ok(installation.show_on_desktop(ticked).is_err() && ticked)
@@ -128,6 +140,7 @@ impl Page {
             Ok(refused) => {
                 let detail = if refused { "Windows didn't allow a shortcut on the desktop. You'll find the app in the Start menu." } else if ticked { "You'll find it on the desktop and in the Start menu." } else { "You'll find it in the Start menu." };
                 self.show("Gallery+ is ready", detail.into(), Some(("Open Gallery+", Step::Open)), "Close", false, false);
+                if work.step == Step::Update { self.wish = Some(Wish::Launch); }
             }
             Err(trouble) => {
                 let (heading, detail) = match trouble { Trouble::Known(text) => (self.heading, text.into()), Trouble::Other(text) => ("That didn't work", text) };
@@ -193,7 +206,7 @@ impl Page {
 
         let mut y = bottom - 38.0;
         if let Some(work) = &self.work {
-            let doing = if work.step == Step::Remove { "Removing" } else { "Installing" };
+            let doing = match work.step { Step::Remove => "Removing", Step::Update => "Updating", _ => "Installing" };
             ui.meter(left, bottom - 21.0, 320.0, work.progress.load(Ordering::Relaxed) as f32 / 1000.0);
             ui.c.text(doing, Rect::new(left, bottom - 21.0 - 12.0 - 18.0, width, 18.0), font(14.0, QUIET));
         } else {

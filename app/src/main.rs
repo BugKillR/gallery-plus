@@ -2,6 +2,7 @@
 #![windows_subsystem = "windows"]
 
 mod access;
+mod albums;
 mod app;
 #[cfg(test)]
 mod checks;
@@ -22,6 +23,8 @@ mod samples;
 mod shell;
 mod time;
 mod tree;
+mod update;
+mod web;
 mod window;
 mod words;
 

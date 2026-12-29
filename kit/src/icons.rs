@@ -2,7 +2,7 @@
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(u8)]
-pub enum Icon { Grid, Import, Folder, Left, Right, Close, Play, Pause, Heart, Up, Search, Pin, Drive, Picture, Desktop, OpenFolder, Film, Tick, TurnLeft, TurnRight, Sound, Quiet }
+pub enum Icon { Grid, Import, Folder, Left, Right, Close, Play, Pause, Heart, Up, Search, Pin, Drive, Picture, Desktop, OpenFolder, Film, Tick, TurnLeft, TurnRight, Sound, Quiet, Album, Plus }
 
 impl Icon {
     pub(crate) fn path(self) -> &'static str {
@@ -28,6 +28,8 @@ impl Icon {
             Icon::TurnRight => "M21,12A9,9 0 1 1 12,3A9.75,9.75 0 0 1 18.74,5.74L21,8 M21,3V8H16",
             Icon::Sound => "M11,5L6.5,9H3A1,1 0 0 0 2,10V14A1,1 0 0 0 3,15H6.5L11,19Z M15.5,9A4.5,4.5 0 0 1 15.5,15 M18.5,6A9,9 0 0 1 18.5,18",
             Icon::Quiet => "M11,5L6.5,9H3A1,1 0 0 0 2,10V14A1,1 0 0 0 3,15H6.5L11,19Z M22,9L16,15 M16,9L22,15",
+            Icon::Album => "M18,22H4A2,2 0 0 1 2,20V6 M22,13L20.7,11.7A2.41,2.41 0 0 0 17.3,11.7L11,18 M10,8A2,2 0 1 1 14,8A2,2 0 1 1 10,8Z M8,2H20A2,2 0 0 1 22,4V16A2,2 0 0 1 20,18H8A2,2 0 0 1 6,16V4A2,2 0 0 1 8,2Z",
+            Icon::Plus => "M5,12H19 M12,5V19",
             Icon::Tick => "M4.7,12.4L10,17.6L19.3,7",
         }
     }
@@ -72,7 +74,7 @@ mod tests {
 
     #[test]
     fn every_icon_can_be_read() {
-        for icon in [Icon::Grid, Icon::Import, Icon::Folder, Icon::Left, Icon::Right, Icon::Close, Icon::Play, Icon::Pause, Icon::Heart, Icon::Up, Icon::Search, Icon::Pin, Icon::Drive, Icon::Picture, Icon::Desktop, Icon::OpenFolder, Icon::Film, Icon::Tick] {
+        for icon in [Icon::Grid, Icon::Import, Icon::Folder, Icon::Left, Icon::Right, Icon::Close, Icon::Play, Icon::Pause, Icon::Heart, Icon::Up, Icon::Search, Icon::Pin, Icon::Drive, Icon::Picture, Icon::Desktop, Icon::OpenFolder, Icon::Film, Icon::Tick, Icon::TurnLeft, Icon::TurnRight, Icon::Sound, Icon::Quiet, Icon::Album, Icon::Plus] {
             assert!(matches!(strokes(icon.path())[0], Stroke::Move(..)), "{icon:?} starts somewhere");
         }
         assert_eq!(strokes("M12,17V3 M6,11L12,17"), [Stroke::Move(12.0, 17.0), Stroke::Line(12.0, 3.0), Stroke::Move(6.0, 11.0), Stroke::Line(12.0, 17.0)]);

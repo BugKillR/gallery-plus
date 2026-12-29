@@ -3,7 +3,7 @@
 use crate::page::{Act, Page, SIZE, Wish, too_old};
 use kit::access::{self, Deed, Host, Thing, gather, key};
 use kit::canvas::Graphics;
-use kit::system::{blend_title_bar, choose_folder, is_down, open};
+use kit::system::{blend_title_bar, choose_folder, is_down};
 use kit::windows::Win32::Foundation::*;
 use kit::windows::Win32::Graphics::Gdi::{GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow, ValidateRect};
 use kit::windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -70,6 +70,8 @@ pub fn run(page: Page) -> Result<()> {
         SHELL.with(|shell| *shell.borrow_mut() = Some(Shell { page, canvas, window }));
         with(Shell::paint);
         let _ = ShowWindow(window, SW_SHOWDEFAULT);
+        // An update is at work already.
+        settle(window);
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() { let _ = TranslateMessage(&message); DispatchMessageW(&message); }
         SHELL.with(|shell| shell.borrow_mut().take());
@@ -90,7 +92,8 @@ fn settle(window: HWND) {
             let start = start.map(|start| start.display().to_string());
             if let Some(picked) = choose_folder(window, "Choose where to install Gallery+", start.as_deref()) { with(|shell| shell.page.choose(picked.as_ref())); settle(window); }
         }
-        Some(Wish::Launch(app)) => { open(&app.display().to_string()); unsafe { let _ = DestroyWindow(window); } }
+        // Otherwise the button to open it is still there.
+        Some(Wish::Launch) => if with(|shell| shell.page.installation.clone()).is_some_and(|installation| installation.launch()) { unsafe { let _ = DestroyWindow(window); } },
         Some(Wish::Close) => unsafe { let _ = DestroyWindow(window); },
         None => {}
     }

@@ -5,9 +5,10 @@ use crate::app::{Act, AfterEvent, App, Scope, Tile};
 use crate::data::Data;
 use crate::desk::Post;
 use crate::draw;
-use crate::files::{Effect, effect_of, unpack};
+use crate::files::{Effect, Goal, effect_of, unpack};
 use crate::input::{Button, Grab, Held};
 use crate::shell::Place;
+use crate::update;
 use crate::words::count;
 use kit::canvas::Graphics;
 use kit::system::{blend_title_bar, choose_folder, is_down, moves, open, say};
@@ -130,6 +131,7 @@ pub fn run(data: Data, folder: Option<String>) -> Result<()> {
         with(Shell::paint);
         let _ = ShowWindow(window, SW_SHOWDEFAULT);
         settle(window);
+        if update::is_installed() { with(|shell| shell.app.look_for_update()); }
 
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
@@ -186,8 +188,12 @@ fn outside(window: HWND, event: AfterEvent) {
             if let Some(target) = choose_folder(window, &title, start.as_deref()) { with(|shell| shell.app.transfer(shots, &target, moving)); }
         }
         AfterEvent::Open(path) => if !open(&path) { with(|shell| shell.app.finish("Windows couldn't open it.".into(), false)); }
-        AfterEvent::Drag(paths) => {
-            if let Err(error) = drag(window, &paths) { with(|shell| shell.app.data.log(&format!("Dragging failed: {}", error.message()))); }
+        AfterEvent::Update(setup) => match update::start(&setup) {
+            Ok(()) => if with(|shell| shell.app.close()) == Some(true) { unsafe { let _ = DestroyWindow(window); } return; },
+            Err(error) => { with(|shell| shell.app.fail_update(&error, "Windows didn't let the update start. You can also download the setup from the app's page on GitHub.")); }
+        }
+        AfterEvent::Drag { paths, may_move } => {
+            if let Err(error) = drag(window, &paths, may_move) { with(|shell| shell.app.data.log(&format!("Dragging failed: {}", error.message()))); }
             with(|shell| { shell.app.target = None; shell.app.dirty = true; });
         }
     }
@@ -201,13 +207,13 @@ fn load(places: &[Place]) -> Result<IDataObject> {
 }
 
 /// Hands files over to whatever they are dropped on, here or in any other program.
-fn drag(window: HWND, paths: &[String]) -> Result<()> {
+fn drag(window: HWND, paths: &[String], may_move: bool) -> Result<()> {
     let places: Vec<Place> = paths.iter().filter_map(|path| Place::of(path)).collect();
     if places.is_empty() { return Ok(()); }
     unsafe {
         let _ = ReleaseCapture();
         let data = load(&places)?;
-        SHDoDragDrop(Some(window), &data, None, DROPEFFECT_COPY | DROPEFFECT_MOVE)?;
+        SHDoDragDrop(Some(window), &data, None, if may_move { DROPEFFECT_COPY | DROPEFFECT_MOVE } else { DROPEFFECT_COPY })?;
     }
     Ok(())
 }
@@ -343,15 +349,18 @@ fn files_in(data: &IDataObject) -> Vec<String> {
     }
 }
 
-/// What would happen here: the folder that takes the files, and how. Marks it, too.
-pub fn drop_at(app: &mut App, x: f32, y: f32, files: &[String], ctrl: bool, shift: bool, may_move: bool) -> (Effect, String) {
+/// What would happen here: the folder or album that takes the files, and how. Marks it, too.
+pub fn drop_at(app: &mut App, x: f32, y: f32, files: &[String], ctrl: bool, shift: bool, may_move: bool) -> (Effect, Goal) {
     let act = app.hit(x, y).map(|zone| zone.act.clone()).filter(|_| app.job.is_none() && app.ask.is_none() && app.menu.is_none());
     let folder = act.as_ref().and_then(|act| app.folder_of(act));
-    let onto_sheet = matches!(act, Some(Act::Sheet | Act::Tile(Tile::Photo(_)) | Act::Tick(_) | Act::Love(_))) && app.scope != Scope::Favorites;
-    let (effect, target) = match (folder, onto_sheet) {
-        (Some(folder), _) => (effect_of(files, &folder, ctrl, shift, may_move), folder),
-        (None, true) => (effect_of(files, &app.folder, ctrl, shift, may_move), app.folder.clone()),
-        _ => (Effect::None, String::new()),
+    let onto_sheet = matches!(act, Some(Act::Sheet | Act::Tile(Tile::Photo(_)) | Act::Tick(_) | Act::Love(_)));
+    let album = match act { Some(Act::Scope(Scope::Album(id))) => Some(id), _ => match app.scope { Scope::Album(id) if onto_sheet => Some(id), _ => None } };
+    let (effect, target) = match (album.and_then(|id| app.data.album(id)), folder) {
+        // The files stay where they are, so nothing may be moved. What is in there already needs nothing.
+        (Some(album), _) => (if files.iter().all(|file| album.photos.has(file)) { Effect::None } else { Effect::Copy }, Goal::Album(album.id)),
+        (None, Some(folder)) => (effect_of(files, &folder, ctrl, shift, may_move), Goal::Folder(folder)),
+        (None, None) if onto_sheet && !app.scope.is_gathered() => (effect_of(files, &app.folder, ctrl, shift, may_move), Goal::Folder(app.folder.clone())),
+        _ => (Effect::None, Goal::Nothing),
     };
     let mark = act.filter(|_| effect != Effect::None && !onto_sheet).map(|act| if let Act::Expand(id) = act { Act::Node(id) } else { act });
     if app.target != mark { app.target = mark; app.dirty = true; }
@@ -359,7 +368,7 @@ pub fn drop_at(app: &mut App, x: f32, y: f32, files: &[String], ctrl: bool, shif
 }
 
 impl Dropping_Impl {
-    fn over(&self, keys: MODIFIERKEYS_FLAGS, at: &POINTL, effect: *mut DROPEFFECT) -> (Effect, String) {
+    fn over(&self, keys: MODIFIERKEYS_FLAGS, at: &POINTL, effect: *mut DROPEFFECT) -> (Effect, Goal) {
         // SAFETY: Windows hands over the place for the answer.
         let may = unsafe { *effect };
         let found = with(|shell| {
@@ -367,7 +376,7 @@ impl Dropping_Impl {
             unsafe { let _ = ScreenToClient(shell.app.window, &mut point); }
             let scale = shell.canvas.scale;
             drop_at(&mut shell.app, point.x as f32 / scale, point.y as f32 / scale, &self.files.borrow(), keys.0 & MK_CONTROL.0 != 0, keys.0 & MK_SHIFT.0 != 0, may.contains(DROPEFFECT_MOVE))
-        }).unwrap_or((Effect::None, String::new()));
+        }).unwrap_or((Effect::None, Goal::Nothing));
         unsafe { *effect = match found.0 { Effect::None => DROPEFFECT_NONE, Effect::Copy => DROPEFFECT_COPY, Effect::Move => DROPEFFECT_MOVE }; }
         if let Some(window) = with(|shell| shell.app.window) { settle(window); }
         found
@@ -406,7 +415,7 @@ impl IDropTarget_Impl for Dropping_Impl {
             if what == Effect::Move { *effect = DROPEFFECT_NONE; }
         }
         let files = std::mem::take(&mut *self.files.borrow_mut());
-        if let Some(window) = with(|shell| { shell.app.take_drop(files, &target, what); shell.app.window }) { settle(window); }
+        if let Some(window) = with(|shell| { shell.app.take_drop(files, target, what); shell.app.window }) { settle(window); }
         Ok(())
     }
 }
@@ -450,6 +459,12 @@ mod tests {
         let places: Vec<Place> = files.iter().map(|file| Place::of(file).unwrap()).collect();
         let data = load(&places).unwrap();
         assert_eq!(files_in(&data), files, "what is dragged out can be read by whoever gets it");
+        // As out of an album or the favorites.
+        let mut apart = ["DSCF2146.JPG", "Temples\\DSCF2130.JPG", "Old town\\DSCF2110.JPG", "DSCF2140.JPG"].map(|file| join(&home, file)).to_vec();
+        apart.retain(|file| exists(file));
+        assert!(apart.len() >= 3);
+        let gathered = load(&apart.iter().map(|file| Place::of(file).unwrap()).collect::<Vec<_>>()).unwrap();
+        assert_eq!(files_in(&gathered), apart, "also from several folders at once, and in this order");
 
         let target: IDropTarget = Dropping { files: RefCell::default(), helper: None }.into();
         let mut origin = POINT { x: 0, y: 0 };

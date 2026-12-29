@@ -13,7 +13,9 @@ most at the top, and see the film simulation recipe of every Fujifilm photo.
 
 - Shows photos, RAW files and videos by day, with their size, format and film simulation
 - **Favorites:** a heart on every photo you like, also on the small pictures of folders, and all of them together on one page
+- **Albums** gather photos from any folder under a name, for example the ones you want to share. The files stay where they are, and nothing is copied
 - **Pinned folders** at the top of the side bar
+- **Folders** stand above the photos, or among them on the day they were created. **Folders on top** switches between the two, and the app remembers it
 - **Videos** play right in the app, with a volume control that remembers how loud you like it
 - **Turns** photos and videos by 90 degrees to the left or right, without changing the files
 - Moves, copies, renames and deletes, with a JPEG and its RAW file always together. Deleted files go to the Recycle Bin, and Ctrl+Z takes a move back
@@ -24,7 +26,7 @@ most at the top, and see the film simulation recipe of every Fujifilm photo.
 
 You need a PC with Windows 11. Windows 10 (version 2004 or later) should work too, but hasn't been tried.
 
-1. **[Download the setup](../../releases/latest/download/GalleryPlusSetup.exe)**. It is one file named GalleryPlusSetup, about 3 MB.
+1. **[Download the setup](../../releases/latest/download/GalleryPlusSetup.exe)**. It is one file named GalleryPlusSetup, about 3.5 MB.
 2. Open it from your browser's list of downloads, or from your **Downloads** folder.
 3. Choose **Install**. If you don't want a shortcut on your desktop, untick the box first.
    The recommended folder suits most people. To install somewhere else, on another drive for example, choose **Change** first.
@@ -48,11 +50,13 @@ you downloaded it from this page.
 
 ### Later
 
-- **To update,** [download the setup](../../releases/latest/download/GalleryPlusSetup.exe) again and open it. It finds the app wherever you installed it.
-- **Your favorites stay.** They are kept apart from the app, and no update touches them.
+- **To update,** choose **Update** when the app offers a new version. It closes for a moment and opens again by itself. It only looks when it opens.
+  If you choose **Later**, a **New update** button waits in the side bar. Version 0.1.0 can't do this yet, so from there
+  [download the setup](../../releases/latest/download/GalleryPlusSetup.exe) once more and open it. It finds the app wherever you installed it.
+- **Your favorites and albums stay.** They are kept apart from the app, and no update touches them.
 - **To move the app to another folder,** open the setup, choose **Change**, pick the folder and choose **Move**.
 - **To remove the app,** open Windows' **Settings > Apps > Installed apps** and find Gallery+. Your photos and videos stay, and so do your
-  favorites, unless you tick the box that deletes them.
+  favorites and albums, unless you tick the box that deletes them.
 
 ## Favorites
 
@@ -65,6 +69,22 @@ Click the heart on a photo, or press F. **Favorites** in the side bar shows them
   when you open the folder it is in now.
 - They are kept in `%LOCALAPPDATA%\GalleryPlus\favorites.json`. The app also keeps the state before the last change, and one for each of the last ten days
   you changed something, in the `backup` folder beside it. If the file is ever damaged or gone, the app goes on with the last good one by itself.
+
+## Albums
+
+![An album with all its photos selected, ready to be dragged into another program](docs/album.png)
+
+An album is a folder that only exists in Gallery+. It remembers which photos belong together, wherever they are, and takes no space on your disk.
+
+1. Select photos in a folder or among your favorites, and click **Add to album**. Choose an album or **New album**.
+   You can also press A, or drag photos onto an album in the side bar.
+2. Open the album in the side bar. To share it, click **Select all** and drag the photos into another program, such as the page in your browser
+   where you want to upload them. Ctrl+C copies them instead.
+
+- Only the photos you see are handed over, without their RAW files, because most websites don't take those.
+- The Delete key takes a photo out of the album, and Ctrl+Z puts it back. The file isn't touched.
+- Right-click an album to rename or delete it. Its photos stay where they are.
+- Like hearts, albums follow photos that you rename or move. They are kept in the `albums` folder beside the favorites, with backups of their own.
 
 ## Look closer
 
@@ -85,17 +105,18 @@ Click the heart on a photo, or press F. **Favorites** in the side bar shows them
 | Arrow keys | Move between photos |
 | Enter, or double click | Open or close the large view |
 | F | Add or remove a heart |
+| A | Add to an album |
 | R, Shift+R | Turn right or left |
 | Space | Select or unselect, or play a video in the large view |
 | Up, Down, M | Louder, quieter, or no sound while a video is open |
 | Ctrl+A, Ctrl+click, Shift+click | Select everything shown, one more, or a range |
 | Ctrl+C, Ctrl+X, Ctrl+V | Copy, cut and paste files, also to and from File Explorer |
-| F2, Delete, Ctrl+Z | Rename, delete, take back |
+| F2, Delete, Ctrl+Z | Rename, delete, take back. In an album, Delete only takes the photo out of it |
 | Ctrl+F | Search by name or film simulation |
 | Ctrl+Shift+N | New folder |
 | Alt+Left, Alt+Right, Alt+Up | Back, forward, one folder up |
 | Right click | Everything that can be done with a photo or folder. This is also how folders are pinned |
-| Drag | Move photos to a folder, or hold Ctrl to copy them. They can also be dragged to other programs |
+| Drag | Move photos to a folder, or hold Ctrl to copy them. Dropped on an album, they are added to it. They can also be dragged to other programs |
 
 ## If something doesn't work
 
@@ -103,13 +124,14 @@ Click the heart on a photo, or press F. **Favorites** in the side bar shows them
 | --- | --- |
 | "Windows can't play this video here" | Install *HEVC Video Extensions* from the Microsoft Store. Windows needs it for videos from newer cameras |
 | A HEIF or RAW photo has no picture | Install *HEIF Image Extensions* or *Raw Image Extension* from the Microsoft Store |
-| A favorite is missing | It may be on a drive that isn't connected. It comes back with the drive |
+| A favorite or a photo of an album is missing | It may be on a drive that isn't connected. It comes back with the drive |
 
 The app writes problems down in `%LOCALAPPDATA%\GalleryPlus\log.txt`. If you attach it to an issue, read through it first.
 
 ## Privacy
 
-No account, no ads, no tracking. The app never uses the internet, and everything it remembers stays in that one folder on your PC.
+No account, no ads, no tracking. When the app opens, it asks GitHub once whether there is a newer version, and downloads it only if you say so.
+It tells GitHub only its own name and version, and nothing about you or your photos. The app doesn't use the internet for anything else, and everything it remembers stays in that one folder on your PC.
 
 ## Build it yourself
 

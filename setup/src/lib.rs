@@ -51,7 +51,12 @@ pub fn run(files: Option<&'static [File]>) {
         };
         exit(done.is_err() as i32);
     }
-    if let Err(error) = window::run(page::Page::new(installation, files, VERSION)) {
+    // The app starts its own update with "/update <its process>", and closes.
+    let page = match words.iter().position(|word| word == "/update").and_then(|at| words.get(at + 1)) {
+        Some(app) if files.is_some() => page::Page::update(installation, files, VERSION, app.to_string_lossy().into_owned()),
+        _ => page::Page::new(installation, files, VERSION),
+    };
+    if let Err(error) = window::run(page) {
         say(None, &format!("The setup can't start.\n\n{}", error.message()), "Gallery+ Setup");
         exit(1);
     }
@@ -65,7 +70,7 @@ fn run_copy(own: &Path, words: &[std::ffi::OsString]) -> bool {
 }
 
 /// A program can't be deleted or replaced until it has ended.
-fn wait_for(id: &str) {
+pub(crate) fn wait_for(id: &str) {
     // SAFETY: the handle is only used while it is open.
     unsafe { if let Ok(id) = id.parse() && let Ok(first) = OpenProcess(PROCESS_SYNCHRONIZE, false, id) { WaitForSingleObject(first, 20_000); let _ = CloseHandle(first); } }
 }

@@ -2,12 +2,13 @@
 //! and every place that can be clicked is noted down on the way.
 
 use crate::app::{Act, App, Bar, Focus, Folder, Line, Pane, Scope, Scroll, Show, Small, Tile};
-use crate::data::TileSize;
+use crate::data::{Album, TileSize};
 use crate::desk::{SmallKey, Task};
 use crate::input::{ASK_FONT, SEARCH_FONT, SHOWS, SORTS, thumb};
 use crate::large::{Shown, clock};
 use crate::media::MediaFile;
 use crate::pictures::Shape;
+use crate::update::spoken;
 use crate::words::{count, join, number, size};
 use kit::canvas::font;
 use kit::theme::*;
@@ -141,7 +142,8 @@ fn side_bar(ui: &mut Pen, app: &mut App, r: Rect) {
     }
     let top = 38.0 + brand;
     let row = |at: usize| Rect::new(12.0, top + at as f32 * 40.0, r.w - 24.0, 38.0);
-    ui.c.fill(row(0).moved(0.0, app.highlight.now() * 40.0), 6.0, CONTROL);
+    let in_album = matches!(app.scope, Scope::Album(_));
+    if !in_album { ui.c.fill(row(0).moved(0.0, app.highlight.now() * 40.0), 6.0, CONTROL); }
     let scopes = [(Scope::Folder, Icon::Folder, "This folder"), (Scope::Deep, Icon::Grid, "With subfolders"), (Scope::Favorites, Icon::Heart, "Favorites")];
     for (at, (scope, icon, name)) in scopes.into_iter().enumerate() {
         let (act, r, on) = (Act::Scope(scope), row(at), app.scope == scope);
@@ -168,7 +170,18 @@ fn side_bar(ui: &mut Pen, app: &mut App, r: Rect) {
     if !app.narrow { ui.c.label("Choose a folder", Rect::new(r4.x + 41.0, r4.y, r4.w - 52.0, r4.h), font(14.0, if hot { INK } else { QUIET })); }
     ui.ring(&act, r4);
     let zone = ui.zone(act, r4).name("Choose a folder");
-    if app.narrow { zone.tip("Choose a folder"); app.scrolls[Pane::Tree as usize] = Scroll::default(); return; }
+    if app.narrow {
+        zone.tip("Choose a folder");
+        let (act, r) = (Act::Albums, row(4));
+        let hot = ui.is_hot(&act);
+        if in_album || hot { ui.c.fill(r, 6.0, if in_album { CONTROL } else { RAISED }); }
+        ui.c.icon(Icon::Album, Rect::new(r.x + 11.0, r.y + 10.0, 18.0, 18.0), if in_album { WHITE } else if hot { INK } else { FAINT }, None, 1.9);
+        ui.ring(&act, r);
+        ui.zone(act, r).name("Albums").tip("Albums").on(in_album);
+        for pane in [Pane::Tree, Pane::Albums] { app.scrolls[pane as usize] = Scroll::default(); }
+        new_update(ui, app, Rect::new(12.0, r.h - 50.0, r.w - 24.0, 38.0));
+        return;
+    }
 
     let (small, words) = (font(12.0, QUIET), font(13.0, INK));
     let (first, second) = (ui.c.line(small), ui.c.line(words));
@@ -185,10 +198,53 @@ fn side_bar(ui: &mut Pen, app: &mut App, r: Rect) {
     ui.c.text(&text, Rect::new(inside.x, inside.y + first + 4.0, inside.w, second), words);
     ui.meter(inside.x, inside.bottom() - 4.0, inside.w, used);
     let start = row(3).bottom() + 14.0;
-    tree(ui, app, Rect::new(12.0, start, r.w - 13.0, card.y - start));
+    let end = if new_update(ui, app, Rect::new(card.x, card.y - 50.0, card.w, 38.0)) { card.y - 58.0 } else { card.y };
+    let all = Rect::new(12.0, start, r.w - 13.0, end - start);
+    let below = albums(ui, app, all);
+    tree(ui, app, all.cut(0.0, below, 0.0, 0.0));
+}
+
+/// A newer version that is waiting. False if there is none.
+fn new_update(ui: &mut Pen, app: &App, r: Rect) -> bool {
+    let Some(update) = &app.update else { return false };
+    let (act, enabled, version) = (Act::Update, app.job.is_none(), spoken(update.version));
+    let hot = enabled && ui.is_hot(&act);
+    let strength = if enabled { 1.0 } else { 0.4 };
+    ui.c.fill(r, 6.0, if hot { HOVER } else { CONTROL });
+    ui.c.icon(Icon::Import, Rect::new(r.x + 11.0, r.y + 10.0, 18.0, 18.0), faded(WHITE, strength), None, 1.9);
+    if !app.narrow {
+        ui.c.label("New update", Rect::new(r.x + 41.0, r.y, r.w - 52.0, r.h), font(14.0, faded(WHITE, strength)));
+        ui.c.label(&version, Rect::new(r.x + 41.0, r.y, r.w - 54.0, r.h), font(12.0, faded(QUIET, strength)).right());
+    }
+    ui.ring(&act, r);
+    let zone = ui.zone(act, r).name(format!("New update, version {version}")).enabled(enabled);
+    if app.narrow { zone.tip(format!("New update, version {version}")); }
+    true
 }
 
 const NODE: f32 = 31.0;
+
+/// The albums. They stay in sight while the folders below are scrolled, and leave them more than half of the place. Returns how much they took.
+fn albums(ui: &mut Pen, app: &mut App, r: Rect) -> f32 {
+    let words = font(12.0, FAINT);
+    let first = ui.c.line(words);
+    ui.c.text("Albums", Rect::new(r.x + 11.0, r.y, r.w, first), words);
+    ui.icon_button(Act::NewAlbum, Rect::new(r.right() - 42.0, r.y + (first - 24.0) / 2.0, 26.0, 24.0), Icon::Plus, 14.0, true).tip("New album");
+    let (many, most) = (app.data.albums.len(), ((r.h * 0.42 / NODE) as usize).max(2));
+    let list = Rect::new(r.x, r.y + first + 6.0, r.w, many.min(most) as f32 * NODE);
+    let scroll = &mut app.scrolls[Pane::Albums as usize];
+    (scroll.view, scroll.content) = (list, many as f32 * NODE);
+    scroll.to = scroll.to.clamp(0.0, scroll.most());
+    scroll.at = scroll.at.min(scroll.most());
+    let scroll = *scroll;
+    ui.clip(list);
+    for (at, one) in app.data.albums.iter().enumerate().skip((scroll.at / NODE) as usize).take(most + 1) {
+        album(ui, app, one, Rect::new(r.x, ui.c.snap(list.y + at as f32 * NODE - scroll.at), r.w - 11.0, NODE));
+    }
+    ui.unclip();
+    scroll_bar(ui, &scroll, Pane::Albums);
+    list.bottom() - r.y + if many > 0 { 14.0 } else { 6.0 }
+}
 
 fn tree(ui: &mut Pen, app: &mut App, r: Rect) {
     let words = font(12.0, FAINT);
@@ -240,6 +296,21 @@ fn tree(ui: &mut Pen, app: &mut App, r: Rect) {
     scroll_bar(ui, &scroll, Pane::Tree);
 }
 
+fn album(ui: &mut Pen, app: &App, album: &Album, row: Rect) {
+    let act = Act::Scope(Scope::Album(album.id));
+    let (hot, current, photos) = (ui.is_hot(&act), app.scope == Scope::Album(album.id), album.photos.count());
+    let color = if current { WHITE } else if hot { INK } else { QUIET };
+    if current || hot { ui.c.fill(row, 6.0, if current { CONTROL } else { RAISED }); }
+    if app.target.as_ref() == Some(&act) { ui.c.outline(row, 6.0, WHITE, 1.0); }
+    let (many, words) = (number(photos), font(11.0, FAINT));
+    let w = ui.c.width(&many, words);
+    ui.c.label(&many, Rect::new(row.right() - 11.0 - w, row.y, w + 1.0, row.h), words);
+    ui.c.icon(Icon::Album, Rect::new(row.x + 13.0, row.y + 8.0, 15.0, 15.0), color, None, 1.9);
+    ui.c.label(&album.name, row.cut(41.0, 0.0, 17.0 + w, 0.0), font(13.0, color));
+    ui.ring(&act, row.inset(2.0));
+    ui.zone(act, row).name(format!("{}, {}", album.name, count(photos, "photo"))).tip("Drag photos here to add them").role(Role::Choice).on(current);
+}
+
 fn scroll_bar(ui: &mut Pen, scroll: &Scroll, pane: Pane) {
     if scroll.most() <= 0.0 { return; }
     let track = Rect::new(scroll.view.right() - 10.0, scroll.view.y, 10.0, scroll.view.h);
@@ -280,12 +351,16 @@ fn head(ui: &mut Pen, app: &mut App, r: Rect) -> f32 {
     let (title, quiet) = (font(26.0, INK).bold(), font(14.0, QUIET).wraps());
     let (y, high) = (44.0, ui.c.line(title));
     let (field, reload) = (if app.narrow { 150.0 } else { 210.0 }, ui.button_size("Reload", Kind::Plain).0);
-    let folder = !app.narrow && app.scope != Scope::Favorites;
-    let forget = app.scope == Scope::Favorites && app.missing > 0;
+    let folder = !app.narrow && !app.scope.is_gathered();
+    let forget = app.scope.is_gathered() && app.missing > 0;
     let mut w = field + 8.0 + reload + 8.0;
     if folder { w += ui.button_size("New folder", Kind::Ghost).0; }
     if forget { w += ui.button_size("Forget missing", Kind::Ghost).0; }
     let right = r.right() - 24.0;
+    // Only where it leaves enough for the name of the album. Ctrl+A does the same.
+    let select = ui.button_size("Select all", Kind::Ghost).0;
+    let all = matches!(app.scope, Scope::Album(_)) && !app.tiles.is_empty() && right - w - select - r.x - 28.0 >= 160.0;
+    if all { w += select; }
     let words = Rect::new(r.x + 28.0, y, (right - w - r.x - 28.0).max(60.0), high);
     ui.c.text(&app.title(), words, title);
     let below = ui.c.text(&app.detail, Rect::new(words.x, y + high + 3.0, words.w - 16.0, 100.0), quiet);
@@ -296,9 +371,10 @@ fn head(ui: &mut Pen, app: &mut App, r: Rect) -> f32 {
     search(ui, app, place);
     let mut left = place.x - 8.0;
     if folder { left = ui.button_before(Act::NewFolder, left, middle, "New folder", Kind::Ghost, true, 34.0); }
+    if all { left = ui.button_before(Act::SelectAll, left, middle, "Select all", Kind::Ghost, true, 34.0); if let Some(zone) = ui.zones.last_mut() { zone.tip("Select all (Ctrl+A)"); } }
     if forget {
         ui.button_before(Act::Forget, left, middle, "Forget missing", Kind::Ghost, true, 34.0);
-        if let Some(zone) = ui.zones.last_mut() { zone.tip("Removes the favorites whose files no longer exist"); }
+        if let Some(zone) = ui.zones.last_mut() { zone.tip(format!("Removes the {} whose files no longer exist", if app.scope == Scope::Favorites { "favorites" } else { "photos" })); }
     }
 
     // What is shown, in which order and how large.
@@ -325,7 +401,29 @@ fn head(ui: &mut Pen, app: &mut App, r: Rect) -> f32 {
         }
         x += w + 10.0;
     }
+    if app.scope == Scope::Folder { (x, y) = folders_on_top(ui, app, (x, y), r.x + 28.0, right); }
+    let _ = x;
     y + 42.0
+}
+
+/// Switches between folders above the photos and folders among them. Where words don't fit, the icon has to do. Returns where it is.
+fn folders_on_top(ui: &mut Pen, app: &App, (mut x, mut y): (f32, f32), left: f32, right: f32) -> (f32, f32) {
+    let (act, on, enabled) = (Act::FoldersOnTop, app.data.folders_on_top, app.show == Show::All);
+    let label = "Folders on top";
+    let (small, wide) = (46.0, 46.0 + 6.0 + ui.c.width(label, font(13.0, INK)));
+    let mut w = if x + wide > right { small } else { wide };
+    if x + w > right { (x, y, w) = (left, y + 42.0, wide); }
+    let (all, hot) = (Rect::new(x, y, w, 34.0), enabled && ui.is_hot(&act));
+    ui.c.outline(all, 6.0, LINE, 1.0);
+    let part = all.inset(3.0);
+    if on { ui.c.card(part, 4.0, faded(HOVER, if enabled { 1.0 } else { 0.4 }), faded(STRONG_LINE, if enabled { 1.0 } else { 0.4 })); }
+    let color = if !enabled { faded(QUIET, 0.4) } else if on { WHITE } else if hot { INK } else { QUIET };
+    ui.c.icon(Icon::Folder, Rect::new(part.x + 13.0, part.y + 7.0, 14.0, 14.0), color, None, 1.9);
+    if w == wide { ui.c.label(label, part.cut(33.0, 0.0, 0.0, 0.0), font(13.0, color)); }
+    ui.ring(&act, part);
+    let tip = if on { "Folders are above the photos. Click to put each one on the day it was created" } else { "Folders are among the photos, on the day they were created. Click to keep them on top" };
+    ui.zone(act, part).name(label).tip(tip).role(Role::Tick).on(on).enabled(enabled);
+    (x, y)
 }
 
 fn search(ui: &mut Pen, app: &mut App, r: Rect) {
@@ -345,24 +443,37 @@ fn foot(ui: &mut Pen, app: &App, r: Rect) -> f32 {
     let (left, right, words) = (r.x + 28.0, r.right() - 24.0, font(14.0, INK));
     let (text, part, undo) = match &app.bar {
         Bar::Choose => {
-            let top = r.bottom() - 63.0;
-            ui.c.rule(r.x, top, r.w, LINE);
-            let middle = top + 32.0;
-            let chosen: Vec<usize> = app.visible().filter(|&i| app.photos[i].selected).collect();
+            let chosen = app.ticked();
             let loved = !chosen.is_empty() && chosen.iter().all(|&i| app.photos[i].favorite);
-            let mut x = ui.button_before(Act::Favorite, right, middle, if loved { "Remove from favorites" } else { "Add to favorites" }, Kind::Primary, !chosen.is_empty(), 38.0) - 16.0;
-            if !chosen.is_empty() {
-                for (act, label, kind) in [(Act::Delete, "Delete", Kind::Plain), (Act::CopyTo, "Copy to", Kind::Plain), (Act::MoveTo, "Move to", Kind::Plain), (Act::Clear, "Clear", Kind::Ghost)] {
-                    x = ui.button_before(act, x, middle, label, kind, true, 28.0) - 8.0;
-                }
-                if let Some(zone) = ui.zones.last_mut() { zone.name("Clear selection"); }
-                x -= 8.0;
-            }
             let files: usize = chosen.iter().map(|&i| app.photos[i].files.len()).sum();
-            let text = if chosen.is_empty() { "Tick photos to work with several at once".into() } else {
-                join([Some(format!("{} selected", count(chosen.len(), "photo"))), (files > chosen.len()).then(|| count(files, "file")), Some(size(chosen.iter().map(|&i| app.photos[i].bytes()).sum()))])
-            };
-            ui.c.label(&text, Rect::new(left, top, x - left, 63.0), words);
+            let say = |files: Option<usize>| join([Some(format!("{} selected", count(chosen.len(), "photo"))), files.map(|files| count(files, "file")), Some(size(chosen.iter().map(|&i| app.photos[i].bytes()).sum()))]);
+            let mut text = if chosen.is_empty() { "Tick photos to work with several at once".into() } else { say((files > chosen.len()).then_some(files)) };
+            let main = if loved { "Remove from favorites" } else { "Add to favorites" };
+            let mut buttons = Vec::new();
+            if !chosen.is_empty() {
+                buttons.push(if matches!(app.scope, Scope::Album(_)) { (Act::TakeOut, "Remove from album", Kind::Plain) } else { (Act::AddToAlbum, "Add to album", Kind::Plain) });
+                buttons.extend([(Act::Delete, "Delete", Kind::Plain), (Act::CopyTo, "Copy to", Kind::Plain), (Act::MoveTo, "Move to", Kind::Plain), (Act::Clear, "Clear", Kind::Ghost)]);
+                // The files of an album are only deleted with the menu.
+                if matches!(app.scope, Scope::Album(_)) { buttons.remove(1); }
+            }
+            let room = right - left;
+            let wide = |ui: &Pen, buttons: &[(Act, &str, Kind)]| ui.button_size(main, Kind::Primary).0 + 8.0 + buttons.iter().map(|(_, label, kind)| ui.button_size(label, *kind).0 + 8.0).sum::<f32>();
+            // Where the buttons don't fit, the menu of a photo still has these.
+            if wide(ui, &buttons) > room { buttons.retain(|(act, ..)| !matches!(act, Act::CopyTo | Act::MoveTo)); }
+            // The words get shorter, or a line of their own, if there is no room beside the buttons.
+            let fits = |ui: &Pen, text: &str| chosen.is_empty() || wide(ui, &buttons) + 8.0 + ui.c.width(text, words) <= room;
+            if !fits(ui, &text) && fits(ui, &say(None)) { text = say(None); }
+            let above = if !fits(ui, &text) { ui.c.line(words) + 4.0 } else { 0.0 };
+            let top = r.bottom() - 63.0 - above;
+            ui.c.rule(r.x, top, r.w, LINE);
+            let middle = r.bottom() - 31.0;
+            let mut x = ui.button_before(Act::Favorite, right, middle, main, Kind::Primary, !chosen.is_empty(), 38.0) - 16.0;
+            for (act, label, kind) in buttons {
+                x = ui.button_before(act, x, middle, label, kind, true, 28.0) - 8.0;
+                if label == "Clear" && let Some(zone) = ui.zones.last_mut() { zone.name("Clear selection"); }
+            }
+            let words_at = if above > 0.0 { Rect::new(left, top + 9.0, room, above) } else { Rect::new(left, top, x - 8.0 - left, 63.0) };
+            ui.c.label(&text, words_at, words);
             return top;
         }
         Bar::Working { text, part } => (text, *part, false),
@@ -466,8 +577,11 @@ fn ahead(app: &mut App, scroll: &Scroll, needs: &mut Needs) {
 
 fn nothing(ui: &mut Pen, app: &App, r: Rect) {
     let hearts = app.scope == Scope::Favorites || app.show == Show::Favorites;
+    let album = matches!(app.scope, Scope::Album(_));
     let text = if let Some(trouble) = &app.trouble { trouble.as_str() }
         else if app.search.text().split_whitespace().next().is_some() { "Nothing here has that name." }
+        else if album && app.missing > 0 && app.photos.is_empty() { "Nothing in this album can be found right now." }
+        else if album && app.photos.is_empty() { "This album is empty. Select photos in any folder or among the favorites, and click Add to album." }
         else if app.scope == Scope::Favorites && app.photos.is_empty() { "No favorites yet. Point at a photo and click its heart, or press F." }
         else if app.show == Show::Favorites { "No favorites in here yet. Point at a photo and click its heart, or press F." }
         else if !app.photos.is_empty() { "Nothing of this kind in here." }
@@ -475,7 +589,7 @@ fn nothing(ui: &mut Pen, app: &App, r: Rect) {
     let (words, w) = (font(14.0, QUIET).wraps().height(21.0).center(), (r.w - 40.0).min(420.0));
     let h = ui.c.measure(text, words, w).1;
     let place = r.middle(w, 56.0 + h);
-    ui.c.icon(if hearts { Icon::Heart } else { Icon::Picture }, Rect::new(place.x + (w - 40.0) / 2.0, place.y, 40.0, 40.0), EMPTY, None, 1.4);
+    ui.c.icon(if hearts { Icon::Heart } else if album { Icon::Album } else { Icon::Picture }, Rect::new(place.x + (w - 40.0) / 2.0, place.y, 40.0, 40.0), EMPTY, None, 1.4);
     ui.c.text(text, Rect::new(place.x, place.y + 56.0, w, h), words);
 }
 
@@ -618,7 +732,7 @@ fn details(ui: &mut Pen, app: &mut App, r: Rect, needs: &mut Needs) {
             name = one.entry.name.clone();
             about = join([Some("Folder".into()), one.contents().map(|contents| contents.to_lowercase())]);
             (exposure, lens, note, view) = (String::new(), String::new(), String::new(), "Open");
-            lines = vec![("Changed", crate::time::local(one.entry.modified).date_and_time()), ("Favorites", if one.hearts > 0 { number(one.hearts) } else { "None".into() }), ("Path", one.entry.path.clone())];
+            lines = vec![("Created", crate::time::local(one.entry.created).date_and_time()), ("Changed", crate::time::local(one.entry.modified).date_and_time()), ("Favorites", if one.hearts > 0 { number(one.hearts) } else { "None".into() }), ("Path", one.entry.path.clone())];
         }
         Some(Tile::Photo(i)) => {
             let turning = [Act::InfoPicture, Act::InfoTurn(1), Act::InfoTurn(3)].iter().any(|act| ui.is_hot(act)) && !app.large.open;
@@ -646,6 +760,8 @@ fn details(ui: &mut Pen, app: &mut App, r: Rect, needs: &mut Needs) {
             if let Some((w, h)) = one.size { all.push(("Pixels", format!("{w} × {h}"))); }
             all.push((if one.files.len() == 1 { "File" } else { "Files" }, one.files.iter().map(|file| file.name()).collect::<Vec<_>>().join("\n")));
             all.push(("Folder", one.main().folder().to_owned()));
+            let albums: Vec<&str> = app.data.albums.iter().filter(|album| album.photos.contains(&one.files)).map(|album| album.name.as_str()).collect();
+            if !albums.is_empty() { all.push((if albums.len() == 1 { "Album" } else { "Albums" }, albums.join("\n"))); }
             lines = all;
             let missing = app.info_small.1.is_none() && one.small.picture.is_none() && app.large.kept(one.id).is_none();
             note = if one.is_video() { app.video_note().to_owned() } else if !missing { String::new() }
@@ -834,7 +950,7 @@ fn question(ui: &mut Pen, app: &mut App, all: Rect) {
     let (title, detail, wrong) = (font(22.0, INK).bold().wraps(), font(14.0, 0xFFA8A8A8).wraps().height(21.0), font(13.0, INK).wraps());
     let part = |c: &Canvas, text: &str, how, gap: f32| if text.is_empty() { 0.0 } else { c.measure(text, how, w).1 + gap };
     let error = ask.wrong.clone().unwrap_or_default();
-    let heights = [part(ui.c, &ask.title, title, 0.0), part(ui.c, &ask.detail, detail, 10.0), if ask.field.is_some() { 56.0 } else { 0.0 }, part(ui.c, &error, wrong, 10.0)];
+    let heights = [part(ui.c, &ask.title, title, 0.0), part(ui.c, &ask.detail, detail, 10.0), if ask.field.is_some() { 56.0 } else if ask.part.is_some() { 24.0 + ui.c.line(wrong) } else { 0.0 }, part(ui.c, &error, wrong, 10.0)];
     let h = heights.iter().sum::<f32>() + 60.0 + 56.0;
     let card = all.middle(480.0, h);
     ui.c.card(card, 6.0, PANEL, STRONG_LINE);
@@ -849,36 +965,49 @@ fn question(ui: &mut Pen, app: &mut App, all: Rect) {
         ui.c.card(r, 6.0, CONTROL, if focused { QUIET } else { STRONG_LINE });
         field.draw(ui.c, r.cut(13.0, 1.0, 11.0, 1.0), ASK_FONT, focused, app.blink);
         ui.zone(Act::AskField, r).name(&ask.title).role(Role::Field).arrow();
-        y += heights[2];
     }
+    if let Some(done) = ask.part {
+        ui.c.text(&ask.progress(), Rect::new(x, y + 12.0, w, 0.0), wrong.color(QUIET));
+        ui.meter(x, y + heights[2] - 4.0, w, done);
+    }
+    y += heights[2];
     ui.c.text(&error, Rect::new(x, y + 10.0, w, 0.0), wrong);
     y += heights[3] + 22.0;
-    let main = ui.button_size(ask.yes, Kind::Primary).0.max(108.0);
-    ui.button(Act::AskMain, Rect::new(x, y, main, 38.0), ask.yes, Kind::Primary, true);
-    let side = ui.button_size("Cancel", Kind::Plain).0 + 12.0;
-    ui.button(Act::AskSide, Rect::new(x + main + 8.0, y, side, 38.0), "Cancel", Kind::Plain, true);
+    let mut left = x;
+    if !ask.yes.is_empty() {
+        let main = ui.button_size(ask.yes, Kind::Primary).0.max(108.0);
+        ui.button(Act::AskMain, Rect::new(x, y, main, 38.0), ask.yes, Kind::Primary, true);
+        left += main + 8.0;
+    }
+    let side = ui.button_size(ask.no, Kind::Plain).0 + 12.0;
+    ui.button(Act::AskSide, Rect::new(left, y, side, 38.0), ask.no, Kind::Plain, true);
 }
 
 fn menu(ui: &mut Pen, app: &mut App, all: Rect) {
-    let Some(menu) = &app.menu else { return };
+    let Some(menu) = &mut app.menu else { return };
     ui.zone(Act::MenuPage, all).role(Role::None).no_focus().arrow();
     let (words, keys) = (font(13.0, INK), font(12.0, FAINT));
     let wide = menu.items.iter().map(|item| ui.c.width(&item.label, words) + if item.keys.is_empty() { 0.0 } else { 24.0 + ui.c.width(item.keys, keys) }).fold(0.0, f32::max) + 30.0;
-    let (w, h) = (wide.max(232.0), menu.items.iter().map(|item| if item.command.is_some() { 30.0 } else { 9.0 }).sum::<f32>() + 10.0);
+    let (w, h) = (wide.clamp(232.0, 380.0), menu.height().min(all.h - 8.0));
+    menu.most = menu.height() - h;
+    menu.from = menu.from.clamp(0.0, menu.most);
     let x = if menu.at.0 + w > all.right() - 4.0 { (menu.at.0 - w).max(4.0) } else { menu.at.0 };
     let r = Rect::new(ui.c.snap(x), ui.c.snap(menu.at.1.min(all.bottom() - h - 4.0).max(4.0)), w, h);
     ui.c.card(r, 6.0, RAISED, STRONG_LINE);
-    let mut y = r.y + 5.0;
+    ui.clip(r.cut(1.0, 5.0, 1.0, 5.0));
+    let mut y = r.y + 5.0 - ui.c.snap(menu.from);
     for (at, item) in menu.items.iter().enumerate() {
         if item.command.is_none() { ui.c.rule(r.x + 11.0, y + 4.0, r.w - 22.0, STRONG_LINE); y += 9.0; continue; }
         let row = Rect::new(r.x + 5.0, y, r.w - 10.0, 30.0);
         if menu.chosen == Some(at) && item.enabled { ui.c.fill(row, 4.0, STRONG_LINE); }
         let strength = if item.enabled { 1.0 } else { 0.4 };
-        ui.c.label(&item.label, row.cut(10.0, 0.0, 10.0, 0.0), words.color(faded(INK, strength)));
+        let beside = if item.keys.is_empty() { 10.0 } else { 22.0 + ui.c.width(item.keys, keys) };
+        ui.c.label(&item.label, row.cut(10.0, 0.0, beside, 0.0), words.color(faded(INK, strength)));
         ui.c.label(item.keys, row.cut(10.0, 0.0, 10.0, 0.0), keys.right().color(faded(FAINT, strength)));
         ui.zone(Act::Menu(at), row).name(&item.label).role(Role::Menu).enabled(item.enabled).no_focus().arrow();
         y += 30.0;
     }
+    ui.unclip();
 }
 
 fn tip(ui: &mut Pen, app: &App, all: Rect) {

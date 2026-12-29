@@ -176,6 +176,14 @@ pub fn landscape(seed: u64, w: u32, h: u32) -> Pixels {
 
 pub fn picture(seed: u64, w: u32, h: u32) -> Vec<u8> { kit::system::start_com(); landscape(seed, w, h).jpeg(0.88).unwrap() }
 
+/// Says when a folder was created.
+pub fn created(folder: &str, time: Ticks) {
+    use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+    let time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_nanos((time - crate::time::read("1970-01-01T00:00:00Z").unwrap()) as u64 * 100);
+    // Windows only opens folders for those who say that they know what they do.
+    std::fs::OpenOptions::new().write(true).custom_flags(0x0200_0000).open(folder).unwrap().set_times(std::fs::FileTimes::new().set_created(time)).unwrap();
+}
+
 /// Three days in Kyoto: 14 photos, and 16 more in the folders inside. Returns the folder.
 pub fn trip(work: &str) -> String {
     // Drawing them takes a while, so every check gets a copy of the same ones.

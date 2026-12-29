@@ -17,7 +17,7 @@ fn things(shell: &Shell) -> Vec<Thing> {
     // Behind a question or a menu, nothing can be reached.
     let first = app.zones.iter().rposition(|zone| matches!(zone.act, Act::AskPage | Act::MenuPage)).unwrap_or(0);
     let zones: Vec<_> = app.zones[first..].iter().filter(|zone| !is_ground(&zone.act) && zone.rect.w > 0.0 && zone.rect.h > 0.0).collect();
-    let mut found = gather(&shell.canvas, &zones, |text| app.menu.is_none() && app.ask.as_ref().is_none_or(|ask| text == ask.title || text == ask.detail || ask.wrong.as_deref() == Some(text)));
+    let mut found = gather(&shell.canvas, &zones, |text| app.menu.is_none() && app.ask.as_ref().is_none_or(|ask| text == ask.title || text == ask.detail || text == ask.progress() || ask.wrong.as_deref() == Some(text)));
     for (thing, zone) in found.iter_mut().zip(&zones) { thing.in_tree = matches!(zone.act, Act::Node(_)); }
     found
 }

@@ -24,7 +24,7 @@ pub struct MediaFile { pub path: String, pub size: u64, pub modified: Ticks, pub
 pub type Shot = Vec<MediaFile>;
 
 #[derive(Clone, PartialEq, Debug)]
-pub struct FolderEntry { pub path: String, pub name: String, pub modified: Ticks }
+pub struct FolderEntry { pub path: String, pub name: String, pub created: Ticks, pub modified: Ticks }
 
 /// What was found in a place.
 #[derive(Default, Debug)]
@@ -108,7 +108,7 @@ fn read(folder: &str, mut file: impl FnMut(MediaFile), mut inner: impl FnMut(Fol
         if about.file_attributes() & HIDDEN != 0 { continue; }
         let name = entry.file_name().to_string_lossy().into_owned();
         if about.file_attributes() & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
-            inner(FolderEntry { path: join(folder, &name), name, modified: about.last_write_time() as Ticks }, kind.is_symlink_dir());
+            inner(FolderEntry { path: join(folder, &name), name, created: about.creation_time() as Ticks, modified: about.last_write_time() as Ticks }, kind.is_symlink_dir());
         } else {
             let kind = kind_of(&name);
             if kind != Kind::None { file(describe_as(join(folder, &name), kind, &about)); }
@@ -191,8 +191,8 @@ pub fn list_deep(folder: &str, cancel: &AtomicBool, progress: &(dyn Fn(usize) + 
     Ok(Listing { folders: Vec::new(), shots: group(all), missing: 0 })
 }
 
-/// The favorites, wherever they are. Folders are read, so that a RAW file finds its JPEG.
-pub fn list_favorites(favorites: &Marks, cancel: &AtomicBool) -> Listing {
+/// The favorites or what is in an album, wherever that is. Folders are read, so that a RAW file finds its JPEG.
+pub fn list_marked(favorites: &Marks, cancel: &AtomicBool) -> Listing {
     let mut folders: Vec<(String, String)> = favorites.all().into_iter().flat_map(|entry| entry.files).filter_map(|path| parent(&path).map(|folder| (key(folder), folder.to_owned()))).collect();
     folders.sort();
     folders.dedup_by(|one, other| one.0 == other.0);
@@ -205,6 +205,18 @@ pub fn list_favorites(favorites: &Marks, cancel: &AtomicBool) -> Listing {
     }
     let missing = favorites.count().saturating_sub(shots.len());
     Listing { folders: Vec::new(), shots, missing }
+}
+
+/// The photos that these files belong to, and those in these folders.
+pub fn shots_of(paths: &[String]) -> Vec<Shot> {
+    let (inside, files_wanted): (Vec<&String>, Vec<&String>) = paths.iter().partition(|path| is_folder(path));
+    let wanted: std::collections::HashSet<String> = files_wanted.iter().map(|path| key(path)).collect();
+    let mut folders: Vec<&str> = files_wanted.iter().filter_map(|path| parent(path)).collect();
+    folders.sort_by_key(|folder| key(folder));
+    folders.dedup_by(|one, other| is_same(one, other));
+    let mut shots: Vec<Shot> = folders.into_iter().filter_map(|folder| files(folder).ok()).flat_map(group).filter(|shot| shot.iter().any(|file| wanted.contains(&key(&file.path)))).collect();
+    shots.extend(inside.into_iter().filter_map(|folder| files(folder).ok()).flat_map(group));
+    shots
 }
 
 /// Puts a RAW file and the photo of the same name together. Anything else stays on its own: two photos that happen

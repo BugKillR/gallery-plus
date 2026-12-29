@@ -3,7 +3,7 @@
 
 use crate::film::{self, News};
 use crate::marks::Marks;
-use crate::media::{self, FolderEntry, Glance, Kind, Listing, MediaFile};
+use crate::media::{self, FolderEntry, Glance, Kind, Listing, MediaFile, Shot};
 use crate::meta::Info;
 use crate::pictures::{self, Loaded, Shape};
 use kit::windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -14,11 +14,12 @@ use kit::{Icon, Pixels};
 use std::collections::VecDeque;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use crate::data::Move;
 use crate::jobs::JobResult;
+use crate::update::Update;
 
 /// Which small picture is meant.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -45,8 +46,14 @@ pub enum Message {
     JobAt(usize, String),
     Transferred { result: JobResult, target: String, moving: bool, photos: bool },
     Undone { back: Vec<Move>, of: usize },
+    /// The photos that were meant for an album.
+    Gathered(u64, Vec<Shot>),
     Recycled { gone: Vec<String>, of: usize, what: String, folder: Option<String> },
     Film(u32, News),
+    /// What GitHub says about the newest version, how much of its setup is there, and where it is in the end.
+    Newest(io::Result<Option<Update>>),
+    FetchedPart(Arc<AtomicBool>, f32),
+    Fetched(Arc<AtomicBool>, io::Result<String>),
 }
 
 /// The way to the window, from any thread.

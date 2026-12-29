@@ -1,7 +1,7 @@
 //! Uses the whole app as somebody in front of it would, only that it draws into memory.
 
-use crate::app::{Act, App, Bar, Focus, Pane, Scope, Show, Tile};
-use crate::files::Effect;
+use crate::app::{Act, App, Bar, Focus, Line, Pane, Scope, Show, Tile};
+use crate::files::{Effect, Goal};
 use crate::data::{Data, Sort, TileSize};
 use crate::desk::Post;
 use crate::draw;
@@ -268,6 +268,101 @@ fn a_folder_is_shown() {
     nothing_wrong(&work);
 }
 
+#[test]
+fn folders_can_be_among_the_photos() {
+    let work = samples::scratch("folders");
+    let home = samples::trip(&work);
+    for (name, time) in [("Temples", "2026-12-26T11:00:00Z"), ("Prints", "2026-12-25T11:00:00Z"), ("Snow", "2026-12-20T11:00:00Z"), ("Empty", "2026-12-20T09:00:00Z"), ("Old town", "2026-12-29T09:00:00Z")] {
+        samples::created(&join(&home, name), crate::time::read(time).unwrap());
+    }
+    let mut b = Bench::open(&work, &home, (1440, 850), 1.25);
+    // Every heading with the folders below it, and how many photos.
+    let days = |b: &Bench| b.app.rows.iter().filter_map(|row| match &row.what {
+        Line::Heading { title, tiles, group } => {
+            let folders: Vec<&str> = b.app.tiles[tiles.clone()].iter().filter_map(|tile| match tile { Tile::Folder(i) => Some(b.app.folders[*i].entry.name.as_str()), _ => None }).collect();
+            Some(format!("{title}: {} + {}{}", folders.join(", "), tiles.len() - folders.len(), if group.is_some() { ", all" } else { "" }))
+        }
+        _ => None,
+    }).collect::<Vec<_>>();
+    assert!(b.app.data.folders_on_top && days(&b)[0].starts_with("Folders: Empty, Old town, Prints, Snow, Temples + 0"), "on top at first: {:?}", days(&b));
+    b.shot("folders-on-top");
+    let photo = b.photo("DSCF2146");
+    b.app.choose(Tile::Photo(photo), true);
+    b.click(&Act::FoldersOnTop);
+    b.shot("folders-among");
+    assert_eq!(days(&b), [
+        "Tuesday, 29 December 2026: Old town + 0", "Saturday, 26 December 2026: Temples + 6, all", "Friday, 25 December 2026: Prints + 0", "Thursday, 24 December 2026:  + 8, all", "Sunday, 20 December 2026: Snow, Empty + 0",
+    ], "each one is on the day it was created");
+    assert_eq!((b.app.current, b.names().len(), b.app.detail.starts_with("14 photos, 5 folders, ")), (Some(Tile::Photo(photo)), 14, true), "what was chosen stays, and no photo is lost");
+    assert!(all_drawn(&b.app));
+    let order = |b: &Bench| b.app.tiles.iter().map(|tile| match tile { Tile::Photo(i) => b.app.photos[*i].files[0].modified, Tile::Folder(i) => b.app.folders[*i].entry.created }).collect::<Vec<_>>();
+    assert!(order(&b).is_sorted_by(|a, b| a >= b), "by the time too, within a day");
+
+    // Keys go through folders and photos alike. The large view only knows photos.
+    let temples = b.app.folders.iter().position(|folder| folder.entry.name == "Temples").unwrap();
+    let at = b.app.tiles.iter().position(|&tile| tile == Tile::Folder(temples)).unwrap();
+    let last = b.app.tiles[..at].iter().rev().find_map(|tile| match tile { Tile::Photo(i) => Some(*i), _ => None });
+    let next = b.app.tiles[at..].iter().find_map(|tile| match tile { Tile::Photo(i) => Some(*i), _ => None }).unwrap();
+    let before = last.unwrap_or(photo);
+    b.app.focus = Focus::Sheet;
+    b.app.choose(Tile::Photo(before), true);
+    b.tap(VK_RETURN);
+    assert!(b.app.large.open);
+    b.tap(VK_RIGHT);
+    let second = b.app.chosen().unwrap();
+    b.tap(VK_LEFT);
+    assert_eq!(b.app.chosen(), Some(before), "there and back");
+    for _ in 0..20 { b.tap(VK_RIGHT); }
+    assert_eq!(b.app.photos[b.app.chosen().unwrap()].name(), "DSCF2133", "through all of them, past every folder, to the last photo");
+    assert!(second != before && next < b.app.photos.len());
+    b.tap(VK_ESCAPE);
+    b.tap(VK_HOME);
+    assert!(matches!(b.app.current, Some(Tile::Folder(_))), "the newest is a folder");
+    b.tap(VK_RIGHT);
+    b.tap(VK_LEFT);
+    assert!(matches!(b.app.current, Some(Tile::Folder(_))));
+
+    // Selecting is only for photos.
+    let chosen = |b: &Bench| b.app.photos.iter().filter(|photo| photo.selected).count();
+    b.key(VK_A, CTRL);
+    assert_eq!((chosen(&b), b.app.photos.len()), (14, 14));
+    b.click(&Act::Clear);
+    let row = b.app.rows.iter().position(|row| matches!(&row.what, Line::Heading { title, .. } if title.starts_with("Saturday"))).unwrap();
+    b.click(&Act::Select(row));
+    assert_eq!(chosen(&b), 6, "a day's button takes its photos, not its folders");
+    b.click(&Act::Clear);
+
+    // The other orders, the filters and the search
+    b.click(&Act::Sort(Sort::Oldest));
+    assert!(order(&b).is_sorted() && days(&b)[0] == "Sunday, 20 December 2026: Empty, Snow + 0", "{:?}", days(&b));
+    b.click(&Act::Sort(Sort::Name));
+    assert_eq!(days(&b), ["Folders and photos: Empty, Old town, Prints, Snow, Temples + 14, all"]);
+    assert_eq!(b.app.tiles[0], Tile::Photo(b.photo("DSCF2133")), "by name, all of them together");
+    b.click(&Act::Sort(Sort::Size));
+    assert!(b.app.tiles[14..].iter().all(|tile| matches!(tile, Tile::Folder(_))), "a folder has no size, so it comes last");
+    b.click(&Act::Show(Show::Raw));
+    assert_eq!((b.names().len(), b.app.tiles.len()), (5, 5), "a filter for photos hides folders");
+    assert!(!b.app.zone(&Act::FoldersOnTop).unwrap().enabled, "and there is nothing to switch then");
+    b.click(&Act::Show(Show::All));
+    b.click(&Act::Sort(Sort::Newest));
+    b.key(VK_F, CTRL);
+    b.write("temples");
+    assert_eq!(days(&b), ["Saturday, 26 December 2026: Temples + 0"]);
+    b.tap(VK_ESCAPE);
+    b.app.close();
+
+    // It is remembered, and there is room for it in a narrow window.
+    let mut b = { drop(b); Bench::open(&work, &home, (900, 700), 1.0) };
+    assert!(!b.app.data.folders_on_top && days(&b).len() == 5);
+    b.shot("folders-narrow");
+    b.click(&Act::FoldersOnTop);
+    assert!(b.app.data.folders_on_top && days(&b)[0].starts_with("Folders: "), "and back on top");
+    b.shot("folders-narrow-on-top");
+    b.click(&Act::Scope(Scope::Favorites));
+    assert!(b.app.zone(&Act::FoldersOnTop).is_none(), "favorites have no folders");
+    nothing_wrong(&work);
+}
+
 fn nothing_wrong(work: &str) { assert_eq!(std::fs::read_to_string(join(work, "data\\log.txt")).unwrap_or_default(), "", "nothing went wrong on the way"); }
 
 #[test]
@@ -441,14 +536,14 @@ fn files_are_moved_and_renamed() {
     let best = b.app.folders.iter().position(|folder| folder.entry.name == "Best of").unwrap();
     let (x, y) = b.place(&Act::Tile(Tile::Folder(best))).center();
     let drop = |b: &mut Bench, x, y, ctrl, files: &[String]| crate::window::drop_at(&mut b.app, x, y, files, ctrl, false, true);
-    assert_eq!(drop(&mut b, x, y, false, &files), (Effect::Move, join(&home, "Best of")));
+    assert_eq!(drop(&mut b, x, y, false, &files), (Effect::Move, Goal::Folder(join(&home, "Best of"))));
     b.shot("dropping");
     assert_eq!(drop(&mut b, x, y, true, &files).0, Effect::Copy);
     let (sx, sy) = b.place(&Act::Sheet).center();
     assert_eq!(drop(&mut b, sx, sy, false, &files).0, Effect::None, "nothing happens where it already is");
     assert_eq!(b.app.target, None);
     let (effect, target) = drop(&mut b, x, y, false, &files);
-    b.app.take_drop(files, &target, effect);
+    b.app.take_drop(files, target, effect);
     b.app.target = None;
     b.settle();
     assert!(crate::media::is_file(&join(&home, "Best of\\DSCF2143.RAF")) && b.names().len() == 12);
@@ -459,6 +554,197 @@ fn files_are_moved_and_renamed() {
     std::fs::remove_dir_all(&home).unwrap();
     b.wait("the missing folder", |app| app.trouble.is_some() || app.folder != home);
     b.shot("gone");
+}
+
+#[test]
+fn photos_are_gathered_in_albums() {
+    let work = samples::scratch("albums");
+    let home = samples::trip(&work);
+    let files = |folder: &str| { let mut all: Vec<String> = crate::media::files(folder).unwrap().into_iter().map(|file| file.path).collect(); all.sort(); all };
+    let on_disk = |home: &str| [home.to_owned(), join(home, "Temples"), join(home, "Empty")].map(|folder| files(&folder));
+    let before = on_disk(&home);
+    let mut b = Bench::open(&work, &home, (1440, 850), 1.0);
+    for name in ["DSCF2146", "DSCF2140"] { let photo = b.photo(name); b.app.set_favorite(&[photo], true); }
+    b.app.data.favorites.set(&[&vec![crate::media::describe(&join(&home, "Temples\\DSCF2130.JPG")).unwrap()]], true).unwrap();
+    b.app.count_hearts();
+    let said = |b: &Bench| match &b.app.bar { Bar::Said { text, undo } => (text.clone(), *undo), _ => (String::new(), false) };
+    let pick = |b: &mut Bench, label: &str| { let at = b.app.menu.as_ref().expect("a menu").items.iter().position(|item| item.label == label).unwrap_or_else(|| panic!("no {label}")); b.click(&Act::Menu(at)); };
+    let new_name = |b: &mut Bench, name: &str| { b.write(name); b.tap(VK_RETURN); };
+
+    // A new one, of favorites
+    b.click(&Act::Scope(Scope::Favorites));
+    b.key(VK_A, CTRL);
+    b.shot("album-foot");
+    b.click(&Act::AddToAlbum);
+    b.shot("album-menu-first");
+    pick(&mut b, "New album");
+    b.shot("album-ask");
+    new_name(&mut b, "  ");
+    assert_eq!(b.app.ask.as_ref().and_then(|ask| ask.wrong.as_deref()), Some("Type a name first."));
+    b.app.type_in(&Act::AskField, "Kyoto");
+    b.tap(VK_RETURN);
+    assert_eq!(said(&b), ("Added 3 photos to Kyoto.".into(), true));
+    let kyoto = b.app.data.albums[0].id;
+    let count = |b: &Bench| b.app.data.album(kyoto).unwrap().photos.count();
+    assert!(count(&b) == 3 && b.app.ticked().is_empty() && b.app.scope == Scope::Favorites);
+    b.click(&Act::Scope(Scope::Album(kyoto)));
+    let mut names = b.names();
+    names.sort();
+    assert_eq!((b.app.title().as_str(), names.as_slice()), ("Kyoto", ["DSCF2130", "DSCF2140", "DSCF2146"].map(str::to_owned).as_slice()));
+    assert!(b.app.detail.starts_with("3 photos, ") && b.app.detail.ends_with("3 favorites") && !b.app.can_go_up(), "{}", b.app.detail);
+    b.shot("album");
+
+    // One more, from its folder
+    b.click(&Act::Back);
+    b.click(&Act::Scope(Scope::Folder));
+    let photo = b.photo("DSCF2139");
+    b.app.choose(Tile::Photo(photo), true);
+    b.settle();
+    b.click_with(&Act::Tile(Tile::Photo(photo)), Button::Right, 1, Held::default());
+    b.shot("album-menu-photo");
+    pick(&mut b, "Add to album");
+    b.shot("album-menu-second");
+    pick(&mut b, "Kyoto");
+    assert_eq!((said(&b).0.as_str(), count(&b)), ("Added DSCF2139 to Kyoto.", 4));
+    b.tap(VK_A);
+    let menu = b.app.menu.as_ref().unwrap();
+    assert!(menu.chosen == Some(0) && menu.items.iter().any(|item| item.label == "Kyoto" && !item.enabled && item.keys == "Already in it"), "what is in it already can't be added again");
+    b.tap(VK_ESCAPE);
+    b.key(VK_Z, CTRL);
+    assert_eq!(count(&b), 3, "undo takes it out again");
+
+    // Dropping: Windows hands over paths, and a RAW file alone brings its JPEG along.
+    let drop = |b: &mut Bench, act: &Act, files: &[String]| { let (x, y) = b.place(act).center(); crate::window::drop_at(&mut b.app, x, y, files, false, false, true) };
+    let row = Act::Scope(Scope::Album(kyoto));
+    let here = b.photo("DSCF2143");
+    let carried = b.app.load_of(here);
+    assert_eq!(drop(&mut b, &row, &carried), (Effect::Copy, Goal::Album(kyoto)));
+    assert_eq!(b.app.target, Some(row.clone()));
+    b.shot("album-drop");
+    b.app.take_drop(carried.clone(), Goal::Album(kyoto), Effect::Copy);
+    b.settle();
+    assert_eq!((count(&b), drop(&mut b, &row, &carried).0), (4, Effect::None), "and what is in there needs nothing");
+    b.app.target = None;
+    let far = join(&home, "Temples\\DSCF2129.JPG");
+    b.app.take_drop(vec![far.clone(), join(&home, "none.txt")], Goal::Album(kyoto), Effect::Copy);
+    b.wait("what was dropped from another folder", |app| app.data.album(kyoto).unwrap().photos.has(&far));
+    b.app.take_drop(vec![join(&home, "Temples")], Goal::Album(kyoto), Effect::Copy);
+    b.wait("a whole folder", |app| app.data.album(kyoto).unwrap().photos.count() == 9);
+    assert_eq!(said(&b).0, "Added 4 photos to Kyoto. 2 were in it already.");
+    b.click(&Act::Undo);
+    assert_eq!(count(&b), 5);
+
+    // Sharing: everything at once, without RAW files
+    b.click(&row);
+    b.click(&Act::SelectAll);
+    b.shot("album-selected");
+    let photo = b.photo("DSCF2146");
+    let load = b.app.load_of(photo);
+    assert!(load.len() == 5 && load.iter().all(|path| path.ends_with(".JPG")), "{load:?}");
+    let (x, y) = b.place(&Act::Tile(Tile::Photo(photo))).center();
+    b.app.mouse_down(x, y, Button::Left, 1, Held::default(), None);
+    b.app.mouse_move(x + 30.0, y, None);
+    assert_eq!(b.app.after.pop(), Some(crate::app::AfterEvent::Drag { paths: load.clone(), may_move: false }), "and whoever takes them can't move them away");
+    b.app.mouse_up(x + 30.0, y, Button::Left);
+    assert_eq!(drop(&mut b, &Act::Sheet, &load).0, Effect::None);
+    b.app.clear_selection();
+
+    // Out of it again
+    b.app.choose(Tile::Photo(photo), true);
+    b.tap(VK_DELETE);
+    assert!(b.app.ask.is_none() && count(&b) == 4 && b.app.data.favorites.count() == 3, "the Delete key only takes it out of the album");
+    assert_eq!(said(&b), ("Removed DSCF2146 from Kyoto. The file stays where it is.".into(), true));
+    b.click(&Act::Undo);
+    b.wait("what was taken out", |app| app.photos.len() == 5);
+    let photo = b.photo("DSCF2146");
+    b.app.choose(Tile::Photo(photo), true);
+    b.tap(VK_RETURN);
+    b.tap(VK_DELETE);
+    b.wait("the next photo", |app| app.photos.len() == 4);
+    b.settle();
+    assert!(b.app.large.open && b.app.chosen() == Some(b.photo("DSCF2143")), "in the large view, the next one follows");
+    b.shot("album-large");
+    b.tap(VK_ESCAPE);
+    b.key(VK_Z, CTRL);
+    b.wait("what was taken out", |app| app.photos.len() == 5);
+    b.settle();
+    assert_eq!(on_disk(&home), before, "nothing happened on the disk");
+
+    // It goes along with files that are renamed, moved, or changed by others
+    let photo = b.photo("DSCF2146");
+    b.app.choose(Tile::Photo(photo), true);
+    b.tap(VK_F2);
+    new_name(&mut b, "Pavilion");
+    assert!(b.names().contains(&"Pavilion".into()) && b.app.missing == 0);
+    b.app.receive(["JPG", "RAF"].map(|kind| join(&home, &format!("DSCF2140.{kind}"))).to_vec(), &join(&home, "Empty"), true);
+    b.wait("the moved photo", |app| app.photos.iter().any(|photo| photo.path().ends_with("Empty\\DSCF2140.JPG")));
+    b.settle();
+    assert!(b.names().len() == 5 && b.app.missing == 0 && b.app.data.album(kyoto).unwrap().photos.has(&join(&home, "Empty\\DSCF2140.JPG")));
+    std::fs::remove_file(&far).unwrap();
+    b.click(&Act::Reload);
+    assert_eq!(b.app.missing, 1);
+    b.shot("album-missing");
+    b.click(&Act::Forget);
+    assert!(b.app.missing == 0 && count(&b) == 4);
+
+    // Names
+    b.click(&Act::NewAlbum);
+    new_name(&mut b, "kyoto");
+    assert!(b.app.ask.as_ref().is_some_and(|ask| ask.wrong.is_some()), "two albums can't have the same name");
+    b.app.type_in(&Act::AskField, "Instagram, ışık");
+    b.tap(VK_RETURN);
+    let other = b.app.data.albums[0].id;
+    assert!(b.app.data.albums.len() == 2 && other != kyoto && b.app.scope == Scope::Album(kyoto), "the newest is on top");
+    b.click(&Act::Scope(Scope::Album(other)));
+    b.shot("album-empty");
+    b.click_with(&row, Button::Right, 1, Held::default());
+    b.shot("album-menu-row");
+    pick(&mut b, "Rename");
+    new_name(&mut b, "Japan");
+    assert_eq!(b.app.data.album(kyoto).unwrap().name, "Japan");
+    assert!(b.app.close());
+    std::mem::drop(b);
+
+    // The next time, in a small window
+    let mut b = Bench::open(&work, &home, (860, 560), 1.0);
+    assert_eq!(b.app.data.albums.iter().map(|album| (album.name.as_str(), album.photos.count())).collect::<Vec<_>>(), [("Instagram, ışık", 0), ("Japan", 4)]);
+    b.click(&Act::Albums);
+    b.shot("album-narrow-menu");
+    pick(&mut b, "Japan");
+    assert_eq!(b.app.title(), "Japan");
+    b.key(VK_A, CTRL);
+    b.shot("album-narrow");
+    let whole = |b: &Bench| b.app.zones.iter().filter(|zone| matches!(zone.act, Act::Favorite | Act::AddToAlbum | Act::TakeOut | Act::Delete | Act::MoveTo | Act::CopyTo | Act::Clear)).all(|zone| zone.rect.x >= 64.0 + 20.0);
+    assert!(whole(&b));
+    b.click(&Act::Scope(Scope::Folder));
+    let all = b.app.folder_tiles..b.app.tiles.len();
+    b.app.select(all, true);
+    b.settle();
+    b.shot("album-narrow-foot");
+    assert!(whole(&b));
+
+    // More albums than fit into a menu
+    for at in 0..30 { b.app.data.add_album(&format!("Album {at}")).unwrap(); }
+    b.click(&Act::Albums);
+    b.shot("album-many");
+    let most = b.app.menu.as_ref().unwrap().most;
+    assert!(most > 100.0);
+    b.tap(VK_UP);
+    let menu = b.app.menu.as_ref().unwrap();
+    assert!(menu.chosen == Some(menu.items.len() - 1) && menu.from == most, "the keyboard brings the last one into view");
+    b.shot("album-many-last");
+    b.tap(VK_RETURN);
+    assert_eq!(b.app.title(), "Japan");
+
+    // Gone
+    b.app.command(crate::input::Command::DeleteAlbum(kyoto), true);
+    b.settle();
+    b.shot("album-delete");
+    b.tap(VK_RETURN);
+    assert!(b.app.data.album(kyoto).is_none() && b.app.scope == Scope::Folder && b.app.photos.len() > 4, "deleting an album leads back to the folder");
+    while b.app.can_go_back() { b.click(&Act::Back); assert_ne!(b.app.scope, Scope::Album(kyoto)); }
+    assert!(crate::media::is_file(&join(&home, "Pavilion.JPG")) && crate::media::is_file(&join(&home, "Pavilion.RAF")) && Data::open(Some(join(&work, "data"))).unwrap().album(kyoto).is_none());
+    nothing_wrong(&work);
 }
 
 #[test]
@@ -581,7 +867,8 @@ fn look() {
 #[ignore = "needs a folder for the pictures, given in GALLERY_DOCS"]
 fn pictures_for_the_readme() {
     let docs = std::env::var("GALLERY_DOCS").expect("GALLERY_DOCS");
-    let work = samples::scratch("Japan");
+    // Drawn over the ones from last time, if there are any.
+    let work = join(&std::env::var("GALLERY_SCRATCH").expect("GALLERY_SCRATCH"), "Japan");
     let home = samples::trip(&work);
     std::fs::remove_dir(join(&home, "Empty")).unwrap();
     let clip = samples::video(&home, "Morning walk.mp4", crate::time::read("2026-12-24T09:12:00Z"));
@@ -593,6 +880,7 @@ fn pictures_for_the_readme() {
     {
         let mut data = Data::open(Some(join(&data, "data"))).unwrap();
         for folder in [&home, &portraits] { data.pin(folder, true); }
+        for name in ["Prints for Mum", "For Instagram"] { data.add_album(name).unwrap(); }
     }
     let mut b = Bench::open(&data, &home, (1440, 860), 1.25);
     // Nobody needs to know which other drives this PC has, or how full it is.
@@ -602,6 +890,11 @@ fn pictures_for_the_readme() {
     b.click_with(&Act::Tile(Tile::Folder(temples)), Button::Left, 2, Held::default());
     for i in [1, 3] { b.app.set_favorite(&[i], true); }
     b.click(&Act::Up);
+    for (at, names) in [(1, ["DSCF2145", "DSCF2141"].as_slice()), (0, &["DSCF2146", "DSCF2144", "DSCF2143", "DSCF2140", "DSCF2137", "DSCF2136"])] {
+        let shots = b.app.shots(&names.iter().map(|name| b.photo(name)).collect::<Vec<_>>());
+        b.app.put_into(b.app.data.albums[at].id, shots);
+    }
+    b.app.hide_message();
     let photo = b.photo("DSCF2142");
     b.app.choose(Tile::Photo(photo), true);
     b.key(VK_R, SHIFT);
@@ -613,6 +906,12 @@ fn pictures_for_the_readme() {
     b.app.open_scope(crate::app::Scope::Favorites);
     b.settle();
     save(&mut b, "favorites.png");
+    b.app.open_scope(crate::app::Scope::Album(b.app.data.albums[0].id));
+    b.settle();
+    b.click(&Act::SelectAll);
+    b.app.mouse_leave();
+    b.settle();
+    save(&mut b, "album.png");
     b.app.open_folder(&home, None);
     b.settle();
     let photo = b.photo("DSCF2143");
