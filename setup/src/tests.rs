@@ -39,7 +39,7 @@ impl Pc {
         let places = Places { folder: root.join("Programs\\Gallery+"), desktop: root.join("Desktop"), start_menu: root.join("Start"), data: root.join("Data"), key: format!(r"Software\GalleryPlus.Tests\{name}") };
         let _ = registry::delete(&places.key);
         for folder in [&places.desktop, &places.data.join("backup"), &places.data.join("albums\\backup")] { fs::create_dir_all(folder).unwrap(); }
-        for file in ["favorites.json", "favorites.json.bak", "turns.json", "pins.json", "settings.json", "log.txt", "backup\\favorites-2026-12-30.json", "albums\\639.json", "albums\\639.json.bak", "albums\\backup\\639-2026-12-30.json", "favorites.json.damaged-639", "mine.txt", "favorites.txt"] {
+        for file in ["favorites.json", "favorites.json.bak", "turns.json", "pins.json", "settings.json", "log.txt", "backup\\favorites-2026-12-30.json", "albums\\639.json", "albums\\639.json.bak", "albums\\order.json", "albums\\backup\\639-2026-12-30.json", "favorites.json.damaged-639", "mine.txt", "favorites.txt"] {
             fs::write(places.data.join(file), if file.starts_with("favorites.json") { FAVORITES } else { file }).unwrap();
         }
         Pc { root, places }
@@ -124,7 +124,7 @@ fn installs_updates_and_removes() {
 fn favorites_are_never_touched() {
     let pc = Pc::new("favorites");
     let before = pc.data();
-    assert_eq!(before.len(), 13);
+    assert_eq!(before.len(), 14);
     let mut setup = pc.setup();
     setup.install(FIRST, "1.0.0", &|_| {}).unwrap();
     assert_eq!(pc.data(), before, "installing doesn't touch the favorites");
@@ -227,7 +227,7 @@ fn trouble_leaves_the_app_whole() {
         assert!(is_known(setup.install(FIRST, "1.0.0", &|_| {}), "Gallery+ is open"), "an app that is open isn't replaced");
         assert!(is_known(setup.remove(true), "Gallery+ is open"), "or removed");
     }
-    assert_eq!((pc.files().as_str(), pc.data().len()), (SECOND_FILES, 13), "all of it is still there");
+    assert_eq!((pc.files().as_str(), pc.data().len()), (SECOND_FILES, 14), "all of it is still there");
     {
         // Windows runs the uninstaller from the folder it has to delete.
         let _running = Running::new(&pc.places.folder.join(REMOVER));
@@ -371,7 +371,7 @@ fn the_pages_lead_through_it() {
     remove.finish();
     assert_eq!(remove.seen(), "Gallery+ is removed|Close", "then only closing is left");
     remove.shot("removed");
-    assert!(!apps.join("Gallery+").exists() && apps.join("file").exists() && pc.data().len() == 13, "it really is gone, and nothing else");
+    assert!(!apps.join("Gallery+").exists() && apps.join("file").exists() && pc.data().len() == 14, "it really is gone, and nothing else");
 }
 
 #[test]

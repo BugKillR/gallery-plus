@@ -1,10 +1,10 @@
 //! Draws the window. Nothing in it is kept from one time to the next: where things are follows from what the app knows,
 //! and every place that can be clicked is noted down on the way.
 
-use crate::app::{Act, App, Bar, Focus, Folder, Line, Pane, Scope, Scroll, Show, Small, Tile};
-use crate::data::{Album, TileSize};
+use crate::app::{Act, App, Bar, Edge, Focus, Folder, Line, Pane, Scope, Scroll, Show, Small, Tile};
+use crate::data::{Album, SIDE, TileSize};
 use crate::desk::{SmallKey, Task};
-use crate::input::{ASK_FONT, SEARCH_FONT, SHOWS, SORTS, thumb};
+use crate::input::{ASK_FONT, Grab, SEARCH_FONT, SHOWS, SORTS, thumb};
 use crate::large::{Shown, clock};
 use crate::media::MediaFile;
 use crate::pictures::Shape;
@@ -46,6 +46,7 @@ pub fn paint(app: &mut App, c: &mut Canvas) -> kit::windows::core::Result<()> {
     (app.dirty, app.moving) = (false, false);
     take_pictures(app, c);
     app.auto_scroll();
+    app.carry_album(passed);
     for scroll in &mut app.scrolls {
         let way = scroll.to - scroll.at;
         if way.abs() < 0.4 || !app.lively { scroll.at = scroll.to; } else { scroll.at += way * (1.0 - (-passed * 18.0).exp()); app.moving = true; }
@@ -58,9 +59,9 @@ pub fn paint(app: &mut App, c: &mut Canvas) -> kit::windows::core::Result<()> {
     let touch = Touch { hot: if app.auto.is_some() { None } else { app.hot.clone() }, down: app.down.clone(), focus };
     let mut ui = Ui::new(c, touch);
 
-    app.narrow = all.w < NARROW_BELOW;
-    let side = if app.narrow { 64.0 } else { 248.0 };
-    let info = if app.current.is_some() { 320.0 } else { 0.0 };
+    (app.wide, app.narrow) = (all.w, all.w < NARROW_BELOW);
+    let (side, details_wide) = app.widths();
+    let (side, info) = (ui.c.snap(side), if app.current.is_some() { ui.c.snap(details_wide) } else { 0.0 });
     let middle = Rect::new(side, 0.0, (all.w - side - info).max(0.0), all.h);
     app.large.stage = middle.cut(0.0, 0.0, 0.0, 60.0);
     side_bar(&mut ui, app, Rect::new(0.0, 0.0, side, all.h));
@@ -70,6 +71,8 @@ pub fn paint(app: &mut App, c: &mut Canvas) -> kit::windows::core::Result<()> {
         sheet(&mut ui, app, Rect::new(middle.x, top, middle.w, (bottom - top).max(0.0)), &mut needs);
     }
     if info > 0.0 { details(&mut ui, app, Rect::new(middle.right(), 0.0, info, all.h), &mut needs); }
+    if !app.narrow { edge(&mut ui, Edge::Side, side, all.h); }
+    if info > 0.0 { edge(&mut ui, Edge::Details, middle.right(), all.h); }
     if app.ask.is_some() { question(&mut ui, app, all); }
     if app.menu.is_some() { menu(&mut ui, app, all); }
     tip(&mut ui, app, all);
@@ -116,6 +119,13 @@ fn take_pictures(app: &mut App, c: &Canvas) {
     }
 }
 
+/// A line that can be dragged. It lights up when the mouse is on it.
+fn edge(ui: &mut Pen, edge: Edge, x: f32, h: f32) {
+    let act = Act::Edge(edge);
+    if ui.is_hot(&act) { ui.c.fill(Rect::new(x - 1.0, 0.0, 2.0, h), 0.0, 0xFF5C5C5C); }
+    ui.zone(act, Rect::new(x - 1.0, 0.0, 7.0, h)).role(Role::None).no_focus().arrow();
+}
+
 fn heart_mark(c: &Canvas, r: Rect, on: bool) { c.icon(Icon::Heart, r, if on { HEART } else { INK }, on.then_some(HEART), 1.9); }
 
 /// The tick and the heart pop when they are set by hand: small, then a little too large, then as they are.
@@ -150,7 +160,7 @@ fn side_bar(ui: &mut Pen, app: &mut App, r: Rect) {
         let hot = ui.is_hot(&act);
         ui.c.icon(icon, Rect::new(r.x + 11.0, r.y + 10.0, 18.0, 18.0), if on { WHITE } else { FAINT }, None, 1.9);
         if !app.narrow {
-            ui.c.label(name, Rect::new(r.x + 41.0, r.y, r.w - 52.0, r.h), font(14.0, if on { WHITE } else if hot { INK } else { QUIET }));
+            ui.c.label(name, Rect::new(r.x + 41.0, r.y, r.w - 45.0, r.h), font(14.0, if on { WHITE } else if hot { INK } else { QUIET }));
             if scope == Scope::Favorites {
                 let (hearts, words) = (number(app.hearts), font(11.0, QUIET).bold());
                 let (w, h) = (ui.c.width(&hearts, words) + 16.0, ui.c.line(words) + 4.0);
@@ -167,7 +177,7 @@ fn side_bar(ui: &mut Pen, app: &mut App, r: Rect) {
     let hot = ui.is_hot(&act);
     if hot { ui.c.fill(r4, 6.0, RAISED); }
     ui.c.icon(Icon::OpenFolder, Rect::new(r4.x + 11.0, r4.y + 10.0, 18.0, 18.0), if hot { INK } else { FAINT }, None, 1.9);
-    if !app.narrow { ui.c.label("Choose a folder", Rect::new(r4.x + 41.0, r4.y, r4.w - 52.0, r4.h), font(14.0, if hot { INK } else { QUIET })); }
+    if !app.narrow { ui.c.label("Choose a folder", Rect::new(r4.x + 41.0, r4.y, r4.w - 45.0, r4.h), font(14.0, if hot { INK } else { QUIET })); }
     ui.ring(&act, r4);
     let zone = ui.zone(act, r4).name("Choose a folder");
     if app.narrow {
@@ -195,7 +205,7 @@ fn side_bar(ui: &mut Pen, app: &mut App, r: Rect) {
     ui.c.card(card, 6.0, PANEL, LINE);
     let inside = card.cut(15.0, 11.0, 15.0, 14.0);
     ui.c.text(&drive, Rect { h: first, ..inside }, small);
-    ui.c.text(&text, Rect::new(inside.x, inside.y + first + 4.0, inside.w, second), words);
+    ui.c.text(&text, Rect::new(inside.x, inside.y + first + 4.0, inside.w + 12.0, second), words);
     ui.meter(inside.x, inside.bottom() - 4.0, inside.w, used);
     let start = row(3).bottom() + 14.0;
     let end = if new_update(ui, app, Rect::new(card.x, card.y - 50.0, card.w, 38.0)) { card.y - 58.0 } else { card.y };
@@ -222,7 +232,8 @@ fn new_update(ui: &mut Pen, app: &App, r: Rect) -> bool {
     true
 }
 
-const NODE: f32 = 31.0;
+/// How high a row of the side bar is.
+pub const NODE: f32 = 31.0;
 
 /// The albums. They stay in sight while the folders below are scrolled, and leave them more than half of the place. Returns how much they took.
 fn albums(ui: &mut Pen, app: &mut App, r: Rect) -> f32 {
@@ -238,9 +249,13 @@ fn albums(ui: &mut Pen, app: &mut App, r: Rect) -> f32 {
     scroll.at = scroll.at.min(scroll.most());
     let scroll = *scroll;
     ui.clip(list);
+    // The one that is held is drawn last, on top of the others and where the mouse is.
+    let held = match (&app.grab, app.mouse) { (Some(Grab::Album { id, grip, moving: true, .. }), Some((_, y))) => Some((*id, y - grip)), _ => None };
+    let row = |ui: &Pen, y: f32| Rect::new(r.x, ui.c.snap(y), r.w - 11.0, NODE);
     for (at, one) in app.data.albums.iter().enumerate().skip((scroll.at / NODE) as usize).take(most + 1) {
-        album(ui, app, one, Rect::new(r.x, ui.c.snap(list.y + at as f32 * NODE - scroll.at), r.w - 11.0, NODE));
+        if held.is_none_or(|(id, _)| id != one.id) { let row = row(ui, list.y + at as f32 * NODE - scroll.at); album(ui, app, one, row, false); }
     }
+    if let Some((id, y)) = held && let Some(one) = app.data.album(id) { let row = row(ui, y.min(list.bottom() - NODE).max(list.y)); album(ui, app, one, row, true); }
     ui.unclip();
     scroll_bar(ui, &scroll, Pane::Albums);
     list.bottom() - r.y + if many > 0 { 14.0 } else { 6.0 }
@@ -261,6 +276,8 @@ fn tree(ui: &mut Pen, app: &mut App, r: Rect) {
     }
     scroll.at = scroll.at.min(scroll.most());
     let (scroll, bar) = (*scroll, if scroll.most() > 0.0 { 10.0 } else { 0.0 });
+    // In a narrow side bar, folders inside others move in less, so that more of their names can be read.
+    let step = (11.0 - (SIDE - 13.0 - r.w).max(0.0) * 0.081).max(5.0);
     ui.clip(r);
     let first = (scroll.at / NODE) as usize;
     for (at, node) in app.tree.nodes.iter().enumerate().skip(first).take((r.h / NODE) as usize + 2) {
@@ -270,7 +287,7 @@ fn tree(ui: &mut Pen, app: &mut App, r: Rect) {
         let color = if current { WHITE } else if hot { INK } else { QUIET };
         if current || hot { ui.c.fill(row, 6.0, if current { CONTROL } else { RAISED }); }
         if app.target.as_ref() == Some(&open) { ui.c.outline(row, 6.0, WHITE, 1.0); }
-        let x = row.x + 5.0 + node.depth.min(6) as f32 * 11.0;
+        let x = row.x + 5.0 + node.depth.min(6) as f32 * step;
         let mut right = row.right() - 11.0;
         if node.hearts > 0 {
             let (hearts, words) = (number(node.hearts), font(11.0, FAINT));
@@ -296,11 +313,11 @@ fn tree(ui: &mut Pen, app: &mut App, r: Rect) {
     scroll_bar(ui, &scroll, Pane::Tree);
 }
 
-fn album(ui: &mut Pen, app: &App, album: &Album, row: Rect) {
+fn album(ui: &mut Pen, app: &App, album: &Album, row: Rect, held: bool) {
     let act = Act::Scope(Scope::Album(album.id));
     let (hot, current, photos) = (ui.is_hot(&act), app.scope == Scope::Album(album.id), album.photos.count());
     let color = if current { WHITE } else if hot { INK } else { QUIET };
-    if current || hot { ui.c.fill(row, 6.0, if current { CONTROL } else { RAISED }); }
+    if held { ui.c.card(row, 6.0, HOVER, STRONG_LINE); } else if current || hot { ui.c.fill(row, 6.0, if current { CONTROL } else { RAISED }); }
     if app.target.as_ref() == Some(&act) { ui.c.outline(row, 6.0, WHITE, 1.0); }
     let (many, words) = (number(photos), font(11.0, FAINT));
     let w = ui.c.width(&many, words);
@@ -308,7 +325,7 @@ fn album(ui: &mut Pen, app: &App, album: &Album, row: Rect) {
     ui.c.icon(Icon::Album, Rect::new(row.x + 13.0, row.y + 8.0, 15.0, 15.0), color, None, 1.9);
     ui.c.label(&album.name, row.cut(41.0, 0.0, 17.0 + w, 0.0), font(13.0, color));
     ui.ring(&act, row.inset(2.0));
-    ui.zone(act, row).name(format!("{}, {}", album.name, count(photos, "photo"))).tip("Drag photos here to add them").role(Role::Choice).on(current);
+    ui.zone(act, row).name(format!("{}, {}", album.name, count(photos, "photo"))).tip("Drag photos here to add them, or drag the album to another place").role(Role::Choice).on(current);
 }
 
 fn scroll_bar(ui: &mut Pen, scroll: &Scroll, pane: Pane) {
@@ -675,7 +692,8 @@ fn mosaic(c: &Canvas, folder: &mut Folder, r: Rect, made_for: (f32, f32), needs:
 /// Folders are drawn for the larger of the two places they are shown in, so that both are sharp.
 fn mini_size(app: &App, i: usize) -> (f32, f32) {
     let w = app.data.tile.width();
-    if app.current == Some(Tile::Folder(i)) && w < 273.0 { (273.0, 182.0) } else { (w, w * 2.0 / 3.0) }
+    let info = app.widths().1 - 47.0;
+    if app.current == Some(Tile::Folder(i)) && w < info { (info, info * 2.0 / 3.0) } else { (w, w * 2.0 / 3.0) }
 }
 
 fn folder(ui: &mut Pen, app: &mut App, i: usize, r: Rect, needs: &mut Needs) {
@@ -716,9 +734,9 @@ fn details(ui: &mut Pen, app: &mut App, r: Rect, needs: &mut Needs) {
     ui.zone(Act::Pane(Pane::Info), r).role(Role::None).no_focus().arrow();
     let scroll = app.scrolls[Pane::Info as usize];
     let at = scroll.at.min((scroll.content - r.h).max(0.0));
-    let (x, w, top) = (r.x + 24.0, 273.0, ui.c.snap(r.y + 16.0 - at));
+    let (x, w, top) = (r.x + 24.0, r.w - 47.0, ui.c.snap(r.y + 16.0 - at));
     ui.clip(r.cut(1.0, 0.0, 0.0, 0.0));
-    let pic = Rect::new(x, top, w, 182.0);
+    let pic = Rect::new(x, top, w, w * 2.0 / 3.0);
     let (quiet, line) = (font(13.0, QUIET), font(13.0, INK));
 
     let (name, about, exposure, lens, view, lines, note);
@@ -753,7 +771,7 @@ fn details(ui: &mut Pen, app: &mut App, r: Rect, needs: &mut Needs) {
             let info = one.info.as_ref();
             name = one.name().to_owned();
             about = join([Some(info.and_then(|info| info.taken).unwrap_or(one.taken).date_and_time()), Some(one.format()), Some(size(one.bytes()).replace(' ', "\u{A0}"))]);
-            exposure = info.map(|info| info.exposure().join("   ")).unwrap_or_default();
+            exposure = info.map(|info| info.exposure().iter().map(|part| part.replace(' ', "\u{A0}")).collect::<Vec<_>>().join("   ")).unwrap_or_default();
             lens = info.map(|info| join([info.model.clone(), info.lens.clone()])).unwrap_or_default();
             view = if app.large.open { "Close preview" } else { "View large" };
             let mut all = Vec::new();
@@ -824,19 +842,26 @@ fn picture(ui: &Pen, app: &mut App, i: usize, r: Rect, needs: &mut Needs) {
     ui.c.corners(r, 6.0, PAGE);
 }
 
-/// A name on the left, and what it is on the right, which may take several lines.
-fn values<T: AsRef<str>, V: AsRef<str>>(c: &Canvas, lines: &[(T, V)], w: f32) -> Vec<(f32, f32)> {
-    let words = font(13.0, INK).wraps().right();
-    lines.iter().map(|(label, value)| { let left = c.width(label.as_ref(), font(13.0, QUIET)) + 12.0; let wide = w - 34.0 - left; (left, c.measure(value.as_ref(), words, wide).1 + 17.0) }).collect()
+/// A name on the left, and what it is on the right, which may take several lines. Where there is hardly any room beside the name, it goes below.
+/// Returns how far from the left and from the top that is, and how high it is in all.
+fn values<T: AsRef<str>, V: AsRef<str>>(c: &Canvas, lines: &[(T, V)], w: f32) -> Vec<(f32, f32, f32)> {
+    let (words, quiet) = (font(13.0, INK).wraps().right(), font(13.0, QUIET));
+    lines.iter().map(|(label, value)| {
+        let left = c.width(label.as_ref(), quiet) + 12.0;
+        let longest = value.as_ref().lines().map(|line| c.width(line, words)).fold(0.0, f32::max);
+        let beside = w - 34.0 - left;
+        let (left, top) = if beside < 110.0 && longest > beside { (0.0, c.line(quiet) + 2.0) } else { (left, 0.0) };
+        (left, top, top + c.measure(value.as_ref(), words, w - 34.0 - left).1 + 17.0)
+    }).collect()
 }
 
-fn lines_height<T: AsRef<str>, V: AsRef<str>>(c: &Canvas, lines: &[(T, V)], w: f32) -> f32 { values(c, lines, w).iter().map(|(_, h)| h).sum() }
+fn lines_height<T: AsRef<str>, V: AsRef<str>>(c: &Canvas, lines: &[(T, V)], w: f32) -> f32 { values(c, lines, w).iter().map(|(.., h)| h).sum() }
 
 fn rows<T: AsRef<str>, V: AsRef<str>>(c: &Canvas, lines: &[(T, V)], x: f32, mut y: f32, w: f32) -> f32 {
-    for ((label, value), (left, h)) in lines.iter().zip(values(c, lines, w)) {
+    for ((label, value), (left, top, h)) in lines.iter().zip(values(c, lines, w)) {
         c.rule(x, y, w, LINE);
-        c.text(label.as_ref(), Rect::new(x + 17.0, y + 9.0, left, h), font(13.0, QUIET));
-        c.text(value.as_ref(), Rect::new(x + 17.0 + left, y + 9.0, w - 34.0 - left, h), font(13.0, INK).wraps().right());
+        c.text(label.as_ref(), Rect::new(x + 17.0, y + 9.0, w - 34.0, h), font(13.0, QUIET));
+        c.text(value.as_ref(), Rect::new(x + 17.0 + left, y + 9.0 + top, w - 34.0 - left, h), font(13.0, INK).wraps().right());
         y += h;
     }
     y

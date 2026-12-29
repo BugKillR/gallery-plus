@@ -43,17 +43,25 @@ pub fn save(path: &str, value: &Json) -> io::Result<()> {
     std::fs::rename(fresh, path)
 }
 
+const ORDER: &str = "order.json";
+
 /// Photos the user gathered under a name. They stay in their folders, the album only knows which ones they are.
 #[derive(Clone)]
 pub struct Album { pub id: u64, pub name: String, pub photos: Arc<Marks> }
+
+/// How wide the side bar and the details usually are. The user can make them wider or narrower, but only so far.
+pub const SIDE: f32 = 248.0;
+pub const DETAILS: f32 = 320.0;
+pub fn within(wide: f32, usual: f32) -> f32 { wide.round().clamp((usual * 0.7).ceil(), usual * 1.5) }
 
 pub struct Data {
     pub folder: String, pub last_folder: Option<String>, pub sort: Sort, pub tile: TileSize,
     /// Whether folders are kept above the photos. Otherwise they are among them, by the day they were created.
     pub folders_on_top: bool,
     pub pins: Vec<String>, pub favorites: Arc<Marks>, pub turns: Arc<Marks>,
-    /// The newest one first.
+    /// In the order the user gave them, below any new ones.
     pub albums: Vec<Album>,
+    pub side: f32, pub details: f32,
     /// How loud videos are, from 0 to 1.
     pub volume: f32, pub muted: bool,
 }
@@ -67,6 +75,7 @@ impl Data {
         std::fs::create_dir_all(&folder)?;
         let settings = load(&join(&folder, "settings.json")).unwrap_or(Json::Null);
         let named = |name: &str| settings.get(name).text().unwrap_or("").to_owned();
+        let wide = |name: &str, usual: f32| settings.get(name).whole().map_or(usual, |wide| within(wide as f32, usual));
         let mut data = Data {
             last_folder: settings.get("LastFolder").text().map(str::to_owned),
             sort: Sort::ALL.into_iter().find(|sort| sort.name() == named("Sort")).unwrap_or(Sort::Newest),
@@ -77,6 +86,7 @@ impl Data {
             turns: Arc::new(Marks::open(join(&folder, "turns.json"))),
             volume: (settings.get("Volume").whole().unwrap_or(100) as f32 / 100.0).clamp(0.0, 1.0),
             muted: matches!(settings.get("Muted"), Json::Bool(true)),
+            side: wide("SideWidth", SIDE), details: wide("DetailsWidth", DETAILS),
             albums: Vec::new(),
             folder,
         };
@@ -88,16 +98,24 @@ impl Data {
     pub fn read_albums(&mut self) {
         let folder = join(&self.folder, "albums");
         let mut ids: Vec<u64> = std::fs::read_dir(&folder).into_iter().flatten().flatten().filter_map(|file| file.file_name().to_str()?.strip_suffix(".json")?.parse().ok()).collect();
-        ids.sort_by(|a, b| b.cmp(a));
+        let order: Vec<u64> = load(&join(&folder, ORDER)).and_then(|order| Some(order.list()?.iter().filter_map(|id| id.text()?.parse().ok()).collect())).unwrap_or_default();
+        // New ones have no place yet, so they come first, and the newest of them on top.
+        ids.sort_by_key(|id| (order.iter().position(|one| one == id).map_or(0, |at| at + 1), std::cmp::Reverse(*id)));
         self.albums = ids.into_iter().map(|id| {
             let photos = match self.album(id) { Some(known) => { known.photos.look_again(); known.photos.clone() } None => Arc::new(Marks::open(join(&folder, &format!("{id}.json")))) };
             Album { id, name: photos.name().unwrap_or("Album".into()), photos }
         }).collect();
     }
 
+    /// Remembers the order the albums have now. It is a file of its own, so that settings of another window don't undo it.
+    pub fn keep_album_order(&self) {
+        let order = Json::List(self.albums.iter().map(|album| Json::Text(album.id.to_string())).collect());
+        if let Err(error) = save(&join(&self.folder, &format!("albums\\{ORDER}")), &order) { self.log(&format!("Saving the order of the albums failed: {error}")); }
+    }
+
     pub fn album(&self, id: u64) -> Option<&Album> { self.albums.iter().find(|album| album.id == id) }
 
-    /// Makes an empty album. Its number says when that was, which also keeps albums in order.
+    /// Makes an empty album. Its number says when that was.
     pub fn add_album(&mut self, name: &str) -> io::Result<u64> {
         let folder = join(&self.folder, "albums");
         std::fs::create_dir_all(&folder)?;
@@ -120,6 +138,8 @@ impl Data {
             ("FoldersOnTop".into(), Json::Bool(self.folders_on_top)),
             ("Volume".into(), Json::Whole((self.volume * 100.0).round() as i64)),
             ("Muted".into(), Json::Bool(self.muted)),
+            ("SideWidth".into(), Json::Whole(self.side as i64)),
+            ("DetailsWidth".into(), Json::Whole(self.details as i64)),
         ]);
         if let Err(error) = save(&join(&self.folder, "settings.json"), &value) { self.log(&format!("Saving the settings failed: {error}")); }
     }
@@ -197,13 +217,15 @@ mod tests {
         one.pin("d:", false);
         assert_eq!(open().pins.join("|"), r"C:\Pictures\Trips", "a deleted folder isn't pinned any more");
         (one.sort, one.tile, one.last_folder) = (Sort::Size, TileSize::Large, Some("C:\\ışık".into()));
-        (one.volume, one.muted, one.folders_on_top) = (0.35, true, false);
+        (one.volume, one.muted, one.folders_on_top, one.side, one.details) = (0.35, true, false, 300.0, 230.0);
         one.save_settings();
         let after = open();
         assert_eq!((after.sort, after.tile, after.last_folder.as_deref()), (Sort::Size, TileSize::Large, Some("C:\\ışık")));
-        assert_eq!((after.volume, after.muted, after.folders_on_top), (0.35, true, false));
+        assert_eq!((after.volume, after.muted, after.folders_on_top, after.side, after.details), (0.35, true, false, 300.0, 230.0));
+        assert_eq!([within(10.0, SIDE), within(9000.0, SIDE), within(10.0, DETAILS), within(9000.0, DETAILS)], [174.0, 372.0, 224.0, 480.0]);
         // As the first version wrote them.
         std::fs::write(join(&work, "settings.json"), "{\r\n  \"LastFolder\": \"C:\\\\Users\",\r\n  \"Sort\": \"Oldest\",\r\n  \"TileSize\": \"Small\"\r\n}").unwrap();
         assert_eq!((open().sort, open().tile, open().volume, open().muted, open().folders_on_top), (Sort::Oldest, TileSize::Small, 1.0, false, true));
+        assert_eq!((open().side, open().details), (SIDE, DETAILS));
     }
 }

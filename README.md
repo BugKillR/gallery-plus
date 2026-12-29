@@ -15,6 +15,7 @@ most at the top, and see the film simulation recipe of every Fujifilm photo.
 - **Favorites:** a heart on every photo you like, also on the small pictures of folders, and all of them together on one page
 - **Albums** gather photos from any folder under a name, for example the ones you want to share. The files stay where they are, and nothing is copied
 - **Pinned folders** at the top of the side bar
+- **Drag the lines** beside the side bar and the details to make them wider or narrower. A double click brings back the usual width
 - **Folders** stand above the photos, or among them on the day they were created. **Folders on top** switches between the two, and the app remembers it. A folder without a photo or video anywhere in it isn't shown there, only in the side bar
 - **Videos** play right in the app, with a volume control that remembers how loud you like it
 - **Turns** photos and videos by 90 degrees to the left or right, without changing the files
@@ -83,6 +84,7 @@ An album is a folder that only exists in Gallery+. It remembers which photos bel
 
 - Only the photos you see are handed over, without their RAW files, because most websites don't take those.
 - The Delete key takes a photo out of the album, and Ctrl+Z puts it back. The file isn't touched.
+- Drag an album up or down in the side bar to change the order.
 - Right-click an album to rename or delete it. Its photos stay where they are.
 - Like hearts, albums follow photos that you rename or move. They are kept in the `albums` folder beside the favorites, with backups of their own.
 

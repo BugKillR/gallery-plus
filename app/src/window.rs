@@ -76,6 +76,7 @@ impl Shell {
         const SCROLL: [u16; 3] = [32652, 32655, 32656];
         if let Some(auto) = &self.app.auto { return PCWSTR(SCROLL[if auto.speed == 0.0 { 0 } else if auto.speed < 0.0 { 1 } else { 2 }] as usize as *const u16); }
         if matches!(self.app.grab, Some(Grab::Stage)) { return if self.app.large.dragging { IDC_SIZEALL } else { IDC_ARROW }; }
+        if matches!(self.app.grab, Some(Grab::Edge(..))) || self.app.grab.is_none() && matches!(self.app.hot, Some(Act::Edge(_))) { return IDC_SIZEWE; }
         match self.app.hot.as_ref().and_then(|act| self.app.zone(act)) { Some(zone) if zone.role == Role::Field => IDC_IBEAM, Some(zone) if zone.hand => IDC_HAND, _ => IDC_ARROW }
     }
 

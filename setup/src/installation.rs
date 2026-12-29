@@ -215,7 +215,7 @@ fn is_state(rest: &str) -> bool { rest.strip_prefix(".json").is_some_and(|rest| 
 
 /// Albums have numbers for names.
 fn after_number(name: &str) -> Option<&str> { let rest = name.trim_start_matches(|letter: char| letter.is_ascii_digit()); (rest.len() < name.len()).then_some(rest) }
-fn is_album(name: &str) -> bool { after_number(name).is_some_and(is_state) }
+fn is_album(name: &str) -> bool { after_number(name).or_else(|| name.strip_prefix("order")).is_some_and(is_state) }
 fn is_album_backup(name: &str) -> bool { after_number(name).and_then(|rest| rest.strip_prefix('-')).is_some_and(is_day) }
 
 /// The states the app keeps for some days, such as favorites-2026-12-30.json.

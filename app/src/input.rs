@@ -1,7 +1,8 @@
 //! The mouse, the keyboard and the menus.
 
-use crate::app::{Act, AfterEvent, App, Focus, Pane, Scope, Show, Tile, Timer};
-use crate::data::{Sort, TileSize};
+use crate::app::{Act, AfterEvent, App, Edge, Focus, Pane, Scope, Show, Tile, Timer};
+use crate::data::{DETAILS, SIDE, Sort, TileSize};
+use crate::draw::NODE;
 use crate::media::MediaFile;
 use kit::canvas::font;
 use kit::edit::Did;
@@ -17,12 +18,19 @@ pub enum Grab {
     Tile(usize, (f32, f32)),
     /// The grip of a scroll bar: where it was taken, and what was scrolled to then.
     Thumb(Pane, f32, f32),
+    /// One of the lines between the parts of the window, and how far beside it the mouse is.
+    Edge(Edge, f32),
+    /// An album: where it was pressed, how far below its upper end, and whether it is on its way to another place.
+    Album { id: u64, from: (f32, f32), grip: f32, moving: bool },
     Stage, Seek, Volume, Text, Press,
 }
 
 /// Scrolling as in a browser: click the middle mouse button, then move away from that spot. The further, the faster.
 /// Any click or key ends it. So does letting go of the button, if it was held down while moving.
 pub struct Auto { pub pane: Pane, from: (f32, f32), last: Instant, rest: f32, held: bool, moved: bool, pub speed: f32 }
+
+/// How far the mouse must move with its button down before that counts as dragging.
+fn least() -> f32 { (unsafe { kit::windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(kit::windows::Win32::UI::WindowsAndMessaging::SM_CXDRAG) }) as f32 }
 
 const STILL_WITHIN: f32 = 12.0;
 const FASTEST: f32 = 9000.0;
@@ -77,7 +85,7 @@ impl App {
     /// Finds out anew what the mouse is on, because things may have moved under it.
     pub fn look_under_mouse(&mut self) {
         let hot = self.mouse.and_then(|(x, y)| self.hit(x, y)).filter(|zone| zone.enabled).map(|zone| zone.act.clone());
-        let held = matches!(self.grab, Some(Grab::Thumb(..) | Grab::Stage | Grab::Seek | Grab::Volume | Grab::Text)) || self.auto.is_some();
+        let held = matches!(self.grab, Some(Grab::Thumb(..) | Grab::Stage | Grab::Seek | Grab::Volume | Grab::Text | Grab::Edge(..) | Grab::Album { moving: true, .. })) || self.auto.is_some();
         if hot == self.hot || held { return; }
         self.hot = hot;
         self.dirty = true;
@@ -99,8 +107,7 @@ impl App {
         self.mouse = Some((x, y));
         match self.grab.clone() {
             Some(Grab::Tile(photo, from)) => {
-                let least = unsafe { kit::windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(kit::windows::Win32::UI::WindowsAndMessaging::SM_CXDRAG) } as f32;
-                if (x - from.0).abs() < least && (y - from.1).abs() < least { return; }
+                if (x - from.0).abs() < least() && (y - from.1).abs() < least() { return; }
                 self.grab = None;
                 self.hide_tip();
                 let load = self.load_of(photo);
@@ -110,6 +117,17 @@ impl App {
                 let scroll = &mut self.scrolls[pane as usize];
                 let room = scroll.view.h - thumb_height(scroll.view.h, scroll.content);
                 if room > 0.0 { scroll.jump(at + (y - from) / room * scroll.most()); }
+                self.dirty = true;
+            }
+            Some(Grab::Edge(edge, beside)) => self.move_edge(edge, x - beside),
+            Some(Grab::Album { id, from, grip, moving }) => {
+                if !moving {
+                    if (x - from.0).abs() < least() && (y - from.1).abs() < least() { return; }
+                    self.down = None;
+                    self.hide_tip();
+                    self.grab = Some(Grab::Album { id, from, grip, moving: true });
+                }
+                self.carry_album(0.0);
                 self.dirty = true;
             }
             Some(Grab::Stage) => self.drag_to((x, y)),
@@ -124,6 +142,19 @@ impl App {
         if self.auto.is_some() { self.dirty = true; }
         self.look_under_mouse();
         if let Some(Act::Menu(at)) = self.hot && let Some(menu) = &mut self.menu && menu.chosen != Some(at) { menu.chosen = Some(at); self.dirty = true; }
+    }
+
+    /// Puts the album that is held where the mouse is, and the others make room. Beyond the ends of a long list, that scrolls.
+    pub fn carry_album(&mut self, seconds: f32) {
+        let (&Some(Grab::Album { id, grip, moving: true, .. }), Some((_, y))) = (&self.grab, self.mouse) else { return };
+        let Some(at) = self.data.albums.iter().position(|album| album.id == id) else { return };
+        let scroll = &mut self.scrolls[Pane::Albums as usize];
+        let (top, view, was) = (y - grip, scroll.view, scroll.at);
+        let beyond = (top - view.y).min(0.0) + (top + NODE - view.bottom()).max(0.0);
+        if beyond != 0.0 { scroll.jump(was + (beyond * 15.0).clamp(-700.0, 700.0) * seconds); }
+        self.moving |= scroll.at != was || beyond != 0.0 && scroll.at > 0.0 && scroll.at < scroll.most();
+        let to = (((top - view.y + scroll.at) / NODE).round().max(0.0) as usize).min(self.data.albums.len() - 1);
+        if to != at { let album = self.data.albums.remove(at); self.data.albums.insert(to, album); }
     }
 
     pub fn mouse_leave(&mut self) { if self.grab.is_none() { self.mouse = None; self.look_under_mouse(); } }
@@ -178,6 +209,23 @@ impl App {
             }
             Act::Seek | Act::Volume => { self.slide_to(&act, x); self.grab = Some(if act == Act::Seek { Grab::Seek } else { Grab::Volume }); return true; }
             Act::Thumb(pane) => { self.grab = Some(Grab::Thumb(pane, y, self.scrolls[pane as usize].at)); return true; }
+            Act::Edge(edge) => {
+                if clicks == 2 {
+                    // Back to the usual width.
+                    match edge { Edge::Side => self.data.side = SIDE, Edge::Details => self.data.details = DETAILS }
+                    self.data.save_settings();
+                    return false;
+                }
+                let (side, details) = self.widths();
+                self.grab = Some(Grab::Edge(edge, x - match edge { Edge::Side => side, Edge::Details => self.wide - details }));
+                return true;
+            }
+            Act::Scope(Scope::Album(id)) => {
+                let scroll = &self.scrolls[Pane::Albums as usize];
+                self.grab = Some(Grab::Album { id, from: (x, y), grip: (y - scroll.view.y + scroll.at).rem_euclid(NODE), moving: false });
+                self.down = Some(act);
+                return true;
+            }
             Act::Track(pane) => {
                 let scroll = &mut self.scrolls[pane as usize];
                 let middle = rect.y + scroll.at / scroll.content.max(1.0) * rect.h + thumb_height(rect.h, scroll.content) / 2.0;
@@ -207,7 +255,9 @@ impl App {
         self.dirty = true;
         match self.grab.take() {
             Some(Grab::Stage) => self.let_go(),
-            Some(Grab::Volume) => self.data.save_settings(),
+            Some(Grab::Volume | Grab::Edge(..)) => self.data.save_settings(),
+            Some(Grab::Album { moving: true, .. }) => self.data.keep_album_order(),
+            Some(Grab::Album { id, .. }) => { self.down = None; self.run(Act::Scope(Scope::Album(id))); }
             Some(Grab::Press) => {
                 self.look_under_mouse();
                 if let Some(act) = self.down.take() && self.hot.as_ref() == Some(&act) { self.run(act); }
@@ -219,7 +269,13 @@ impl App {
 
     /// Something else took the mouse away.
     pub fn mouse_lost(&mut self) {
-        if self.grab.take() == Some(Grab::Stage) { self.lose_hold(); }
+        match self.grab.take() {
+            Some(Grab::Stage) => self.lose_hold(),
+            Some(Grab::Edge(..)) => self.data.save_settings(),
+            // As they were before.
+            Some(Grab::Album { moving: true, .. }) => self.data.read_albums(),
+            _ => {}
+        }
         self.down = None;
         self.stop_auto();
         self.dirty = true;
@@ -365,7 +421,7 @@ impl App {
                     if command == Command::AddToAlbum { self.choose_album(true, place) } else { self.command(command, true) }
                 }
             }
-            Act::Sheet | Act::InfoPicture | Act::Stage | Act::FilmBar | Act::Seek | Act::Volume | Act::AskPage | Act::AskField | Act::MenuPage | Act::Thumb(_) | Act::Track(_) | Act::Pane(_) => {}
+            Act::Sheet | Act::InfoPicture | Act::Stage | Act::FilmBar | Act::Seek | Act::Volume | Act::AskPage | Act::AskField | Act::MenuPage | Act::Thumb(_) | Act::Track(_) | Act::Pane(_) | Act::Edge(_) => {}
         }
     }
 
@@ -492,6 +548,7 @@ impl App {
     pub fn key(&mut self, key: VIRTUAL_KEY, held: Held) -> bool {
         self.hide_tip();
         if self.auto.is_some() { self.stop_auto(); if key == VK_ESCAPE { return true; } }
+        if key == VK_ESCAPE && matches!(self.grab, Some(Grab::Album { moving: true, .. })) { self.mouse_lost(); return true; }
         let Held { ctrl, shift, alt } = held;
         // The right Alt key counts as both, and only writes letters.
         let ctrl = ctrl && !alt;

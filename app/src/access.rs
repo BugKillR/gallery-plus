@@ -10,7 +10,7 @@ use kit::windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 pub struct Screen;
 
 /// Places that only hold others, and aren't things themselves.
-fn is_ground(act: &Act) -> bool { matches!(act, Act::Sheet | Act::Stage | Act::Pane(_) | Act::AskPage | Act::MenuPage | Act::Track(_) | Act::Thumb(_) | Act::FilmBar | Act::InfoPicture) }
+fn is_ground(act: &Act) -> bool { matches!(act, Act::Sheet | Act::Stage | Act::Pane(_) | Act::AskPage | Act::MenuPage | Act::Track(_) | Act::Thumb(_) | Act::Edge(_) | Act::FilmBar | Act::InfoPicture) }
 
 fn things(shell: &Shell) -> Vec<Thing> {
     let app = &shell.app;

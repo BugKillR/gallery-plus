@@ -1,6 +1,6 @@
 //! Where the window is, what it lists, and the photo or folder that is chosen. Knows nothing of Windows' window itself, so the checks can use it alone.
 
-use crate::data::{Data, Sort, TileSize};
+use crate::data::{DETAILS, Data, SIDE, Sort, TileSize, within};
 use crate::desk::{Desk, Message, Post, SmallKey, Task, Watch};
 use crate::input::{Auto, Grab, Menu};
 use crate::large::LargeView;
@@ -43,6 +43,10 @@ pub enum Tile { Folder(usize), Photo(usize) }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pane { Sheet, Tree, Info, Albums }
 
+/// The lines that can be dragged: beside the side bar, and beside the details.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Edge { Side, Details }
+
 /// Everything in the window that can be pointed at.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Act {
@@ -52,7 +56,7 @@ pub enum Act {
     Favorite, AddToAlbum, TakeOut, Clear, MoveTo, CopyTo, Delete, ProgressButton, Undo,
     InfoPicture, InfoHeart, InfoTurn(u8), ViewLarge, CopyRecipe, Reveal,
     Stage, Previous, Next, CloseLarge, LargeHeart, Turn(u8), LargeSelect, Play, FilmBar, FilmButton, Seek, Mute, Volume,
-    Update, AskPage, AskMain, AskSide, AskField, MenuPage, Menu(usize), Thumb(Pane), Track(Pane), Pane(Pane),
+    Update, AskPage, AskMain, AskSide, AskField, MenuPage, Menu(usize), Thumb(Pane), Track(Pane), Pane(Pane), Edge(Edge),
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -285,6 +289,8 @@ pub struct App {
     pub highlight: Glide,
     pub scrolls: [Scroll; 4],
     pub narrow: bool,
+    /// How wide the window is.
+    pub wide: f32,
 }
 
 impl App {
@@ -299,7 +305,7 @@ impl App {
             current: None, reveal: None, fresh: Vec::new(), info_small: Default::default(), hearts,
             job: None, job_count: (0, false), bar: Bar::Choose, undo: Undo::Nothing, ask: None, update: None, fetching: None, source: Source::default(), copied: None, recycle: Arc::new(|paths, owner| crate::shell::recycle(paths, owner)),
             zones: Vec::new(), mouse: None, hot: None, down: None, grab: None, focus: Focus::Sheet, menu: None, auto: None, target: None, tip: None, blink: true, pops: Vec::new(),
-            highlight: Glide::at(0.0), scrolls: Default::default(), narrow: false,
+            highlight: Glide::at(0.0), scrolls: Default::default(), narrow: false, wide: 0.0,
         }
     }
 
@@ -603,6 +609,33 @@ impl App {
         self.set(Timer::Hold, 90);
         self.refresh();
         self.focus = Focus::Sheet;
+    }
+
+    // ---- How wide everything is ----
+
+    /// How wide the side bar usually is, and how much room the photos keep in any case.
+    fn usual(&self) -> (f32, f32) { let side = if self.narrow { 64.0 } else { SIDE }; (side, (self.wide - side - DETAILS).min(crate::draw::NARROW_BELOW - SIDE - DETAILS)) }
+
+    /// How wide the side bar and the details are now. In a small window, whatever was made wider gives way to the photos.
+    pub fn widths(&self) -> (f32, f32) {
+        let (usual, least) = self.usual();
+        let (side, details) = (if self.narrow { usual } else { self.data.side }, self.data.details);
+        let (more, also) = ((side - usual).max(0.0), (details - DETAILS).max(0.0));
+        let part = ((least - (self.wide - side - details)) / (more + also).max(1.0)).clamp(0.0, 1.0);
+        (side - more * part, details - also * part)
+    }
+
+    /// Puts one of the lines here, as far as that is possible. The other one stays where it is.
+    pub fn move_edge(&mut self, edge: Edge, x: f32) {
+        let (side, details) = self.widths();
+        let room = self.wide - self.usual().1;
+        if !self.narrow { self.data.side = side.round(); }
+        self.data.details = details.round();
+        match edge {
+            Edge::Side => self.data.side = within(x, SIDE).min((room - details).floor()),
+            Edge::Details => self.data.details = within(self.wide - x, DETAILS).min((room - side).floor()),
+        }
+        self.dirty = true;
     }
 
     // ---- The sheet ----

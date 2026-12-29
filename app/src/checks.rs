@@ -1,6 +1,6 @@
 //! Uses the whole app as somebody in front of it would, only that it draws into memory.
 
-use crate::app::{Act, App, Bar, Focus, Line, Pane, Scope, Show, Tile};
+use crate::app::{Act, App, Bar, Edge, Focus, Line, Pane, Scope, Show, Tile};
 use crate::files::{Effect, Goal};
 use crate::data::{Data, Sort, TileSize};
 use crate::desk::Post;
@@ -265,6 +265,146 @@ fn a_folder_is_shown() {
     assert!(b.app.narrow && b.app.hearts == 5);
     let data = Data::open(Some(join(&work, "data"))).unwrap();
     assert_eq!((data.last_folder.as_deref(), data.pins), (Some(home.as_str()), vec![join(&home, "Temples"), home.clone()]), "the folder and the pins are remembered");
+    nothing_wrong(&work);
+}
+
+#[test]
+fn the_lines_between_can_be_dragged() {
+    let work = samples::scratch("widths");
+    let home = samples::trip(&work);
+    let mut b = Bench::open(&work, &home, (1440, 850), 1.0);
+    let sheet = |b: &Bench| { let r = b.place(&Act::Sheet); (r.x, b.app.wide - r.right()) };
+    let drag = |b: &mut Bench, edge: Edge, by: f32| {
+        let (x, y) = b.point(&Act::Edge(edge));
+        b.app.mouse_down(x, y, Button::Left, 1, Held::default(), None);
+        // In steps, as a hand does it.
+        for step in 1..=8 { b.app.mouse_move(x + by * step as f32 / 8.0, y + step as f32, None); b.settle(); }
+        assert_eq!(b.app.hot, Some(Act::Edge(edge)), "the line stays lit while it is held");
+        b.shot(&format!("widths-{edge:?}-{by}"));
+        b.app.mouse_up(x + by, y, Button::Left);
+        b.settle();
+    };
+    assert_eq!(sheet(&b), (248.0, 320.0));
+    drag(&mut b, Edge::Side, 60.0);
+    drag(&mut b, Edge::Details, -40.0);
+    assert_eq!(sheet(&b), (308.0, 360.0), "a line follows the mouse, and the other one stays");
+    b.app.close();
+
+    // It is remembered. From 70 % of the usual width to half as much again, and no further.
+    let mut b = { drop(b); Bench::open(&work, &home, (1700, 900), 1.0) };
+    assert_eq!(sheet(&b), (308.0, 360.0));
+    drag(&mut b, Edge::Side, 500.0);
+    drag(&mut b, Edge::Details, -500.0);
+    assert_eq!(sheet(&b), (372.0, 480.0));
+    assert!(all_drawn(&b.app));
+    drag(&mut b, Edge::Side, -500.0);
+    drag(&mut b, Edge::Details, 500.0);
+    assert_eq!(sheet(&b), (174.0, 224.0));
+    b.app.scrolls[Pane::Info as usize].jump(0.0);
+    b.shot("widths-least");
+    let folder = b.app.folders.iter().position(|folder| folder.entry.name == "Temples").unwrap();
+    b.app.choose(Tile::Folder(folder), true);
+    b.settle();
+    b.shot("widths-least-folder");
+    b.click_with(&Act::Edge(Edge::Side), Button::Left, 2, Held::default());
+    b.click_with(&Act::Edge(Edge::Details), Button::Left, 2, Held::default());
+    assert_eq!(sheet(&b), (248.0, 320.0), "a double click brings back the usual width");
+    assert!(b.app.grab.is_none());
+
+    // In a small window the photos keep their room, and what was wide is wide again in a large one.
+    drag(&mut b, Edge::Side, 500.0);
+    drag(&mut b, Edge::Details, -500.0);
+    b.app.close();
+    let mut b = { drop(b); Bench::open(&work, &home, (1100, 700), 1.0) };
+    assert_eq!(sheet(&b), (248.0, 320.0));
+    drag(&mut b, Edge::Details, 500.0);
+    drag(&mut b, Edge::Side, 500.0);
+    assert_eq!(sheet(&b), (344.0, 224.0), "one can have what the other one gave away");
+    b.app.close();
+    let b = { drop(b); Bench::open(&work, &home, (900, 700), 1.0) };
+    assert!(b.app.narrow && b.app.zone(&Act::Edge(Edge::Side)).is_none() && sheet(&b) == (64.0, 224.0));
+    nothing_wrong(&work);
+}
+
+#[test]
+fn albums_can_be_put_in_order() {
+    let work = samples::scratch("order");
+    let home = samples::trip(&work);
+    let mut b = Bench::open(&work, &home, (1440, 850), 1.0);
+    let make = |b: &mut Bench, name: &str| { b.click(&Act::NewAlbum); b.key(VK_A, CTRL); b.write(name); b.tap(VK_RETURN); };
+    for name in ["One", "Two", "Three", "Four"] { make(&mut b, name); }
+    let names = |b: &Bench| b.app.data.albums.iter().map(|album| album.name.clone()).collect::<Vec<_>>().join(" ");
+    let row = |b: &Bench, name: &str| Act::Scope(Scope::Album(b.app.data.albums.iter().find(|album| album.name == name).unwrap().id));
+    assert_eq!(names(&b), "Four Three Two One");
+
+    // A press with a slight tremble still opens it.
+    let act = row(&b, "Two");
+    let (x, y) = b.point(&act);
+    b.app.mouse_down(x, y, Button::Left, 1, Held::default(), None);
+    b.app.mouse_move(x + 1.0, y + 1.0, None);
+    b.app.mouse_up(x + 1.0, y + 1.0, Button::Left);
+    b.settle();
+    assert_eq!((b.app.title(), names(&b)), ("Two".into(), "Four Three Two One".into()));
+
+    let carry = |b: &mut Bench, name: &str, by: f32| {
+        let act = row(b, name);
+        let (x, y) = b.point(&act);
+        b.app.mouse_down(x, y, Button::Left, 1, Held::default(), None);
+        for step in 1..=10 { b.app.mouse_move(x, y + by * step as f32 / 10.0, None); b.settle(); }
+        (x, y + by)
+    };
+    let (x, y) = carry(&mut b, "One", -62.0);
+    b.shot("order-carried");
+    assert_eq!(names(&b), "Four One Three Two", "the others make room at once");
+    b.app.mouse_up(x, y, Button::Left);
+    b.settle();
+    assert_eq!((b.app.title(), names(&b)), ("Two".into(), "Four One Three Two".into()), "being carried doesn't open it");
+    let (x, y) = carry(&mut b, "Four", 900.0);
+    b.app.mouse_up(x, y, Button::Left);
+    assert_eq!(names(&b), "One Three Two Four", "far below is the end");
+
+    // Escape, and a mouse that something else takes away, leave everything as it was.
+    carry(&mut b, "Four", -80.0);
+    b.tap(VK_ESCAPE);
+    assert_eq!((names(&b), b.app.grab.is_none()), ("One Three Two Four".into(), true));
+    b.app.mouse_up(x, y, Button::Left);
+    carry(&mut b, "One", 40.0);
+    assert_eq!(names(&b), "Three One Two Four");
+    b.app.mouse_lost();
+    b.settle();
+    assert_eq!(names(&b), "One Three Two Four");
+
+    // It is remembered, also while other windows save their settings. A new album is on top, and one that is gone leaves no gap.
+    let other = Data::open(Some(b.app.data.folder.clone())).unwrap();
+    other.save_settings();
+    let two = b.app.data.albums[2].id;
+    b.app.ask_delete_album(two);
+    b.tap(VK_RETURN);
+    make(&mut b, "Five");
+    assert_eq!(names(&b), "Five One Three Four");
+    b.app.close();
+    let mut b = { drop(b); Bench::open(&work, &home, (1440, 700), 1.0) };
+    assert_eq!(names(&b), "Five One Three Four");
+
+    // More albums than fit: carried beyond the end, the list goes along.
+    for number in 1..=12 { make(&mut b, &format!("N{number}")); }
+    let scroll = |b: &Bench| b.app.scrolls[Pane::Albums as usize];
+    b.app.scrolls[Pane::Albums as usize].jump(0.0);
+    b.app.dirty = true;
+    b.settle();
+    assert!(scroll(&b).most() > 0.0 && names(&b).starts_with("N12 N11 "));
+    let act = row(&b, "N12");
+    let (x, y) = b.point(&act);
+    b.app.mouse_down(x, y, Button::Left, 1, Held::default(), None);
+    let below = scroll(&b).view.bottom() + 40.0;
+    b.app.mouse_move(x, below, None);
+    b.wait("the end of the list", |app| app.data.albums.last().unwrap().name == "N12");
+    b.settle();
+    assert_eq!(scroll(&b).at, scroll(&b).most());
+    b.shot("order-scrolled");
+    b.app.mouse_up(x, below, Button::Left);
+    b.settle();
+    assert!(names(&b).starts_with("N11 N10 ") && names(&b).ends_with(" Five One Three Four N12"), "{}", names(&b));
     nothing_wrong(&work);
 }
 

@@ -17,7 +17,8 @@ Uygulamanın arayüzü İngilizcedir.
 - **Favoriler:** Beğendiğiniz her fotoğrafa bir kalp. Kalpler klasörlerin küçük resimlerinde de görünür, hepsi tek sayfada toplanır
 - **Albümler** her klasörden fotoğrafı bir ad altında toplar, örneğin paylaşmak istediklerinizi. Dosyalar yerinde kalır, hiçbir şey kopyalanmaz
 - **Sabitlenmiş klasörler** kenar çubuğunun en üstünde durur
-- **Klasörler** fotoğrafların üstünde ya da oluşturuldukları günde, fotoğrafların arasında durur. **Folders on top** (klasörler üstte) düğmesiyle seçersiniz, uygulama bunu hatırlar. İçinde hiç fotoğraf ya da video olmayan klasörler burada görünmez, yalnızca yan çubukta durur
+- **Aradaki çizgileri sürükleyerek** kenar çubuğunu ve bilgi panelini genişletip daraltabilirsiniz. Çift tıklama ilk genişliğe döndürür
+- **Klasörler** fotoğrafların üstünde ya da oluşturuldukları günde, fotoğrafların arasında durur. **Folders on top** (klasörler üstte) düğmesiyle seçersiniz, uygulama bunu hatırlar. İçinde hiç fotoğraf ya da video olmayan klasörler burada görünmez, yalnızca kenar çubuğunda durur
 - **Videolar** uygulamanın içinde oynar. Ses ayarı vardır ve son seviyeyi hatırlar
 - Fotoğraf ve videoları 90 derece sağa ya da sola **döndürür**, dosyaları değiştirmez
 - Taşır, kopyalar, yeniden adlandırır ve siler. JPEG ile RAW dosyası hep birlikte gider. Silinenler Geri Dönüşüm Kutusu'na düşer, Ctrl+Z taşımayı geri alır
@@ -85,6 +86,7 @@ Albüm, yalnızca Gallery+'ta var olan bir klasördür. Hangi fotoğrafların bi
 
 - Yalnızca gördüğünüz fotoğraflar gider, RAW dosyaları gitmez, çünkü çoğu site onları kabul etmez.
 - Delete tuşu fotoğrafı albümden çıkarır, Ctrl+Z geri koyar. Dosyaya dokunulmaz.
+- Albümlerin sırasını değiştirmek için albümü kenar çubuğunda yukarı ya da aşağı sürükleyin.
 - Bir albümü yeniden adlandırmak ya da silmek için ona sağ tıklayın. Fotoğraflar yerinde kalır.
 - Kalpler gibi albümler de yeniden adlandırdığınız ya da taşıdığınız fotoğrafları izler. Favorilerin yanındaki `albums` klasöründe, kendi yedekleriyle saklanırlar.
 
