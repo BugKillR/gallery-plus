@@ -2,7 +2,7 @@
 //! and every place that can be clicked is noted down on the way.
 
 use crate::app::{Act, App, Bar, Edge, Focus, Folder, Line, Pane, Scope, Scroll, Show, Small, Tile};
-use crate::data::{Album, SIDE, TileSize};
+use crate::data::{Album, DETAILS, SIDE, TileSize};
 use crate::desk::{SmallKey, Task};
 use crate::input::{ASK_FONT, Grab, SEARCH_FONT, SHOWS, SORTS, thumb};
 use crate::large::{Shown, clock};
@@ -46,7 +46,7 @@ pub fn paint(app: &mut App, c: &mut Canvas) -> kit::windows::core::Result<()> {
     (app.dirty, app.moving) = (false, false);
     take_pictures(app, c);
     app.auto_scroll();
-    app.carry_album(passed);
+    app.scroll_albums(passed);
     for scroll in &mut app.scrolls {
         let way = scroll.to - scroll.at;
         if way.abs() < 0.4 || !app.lively { scroll.at = scroll.to; } else { scroll.at += way * (1.0 - (-passed * 18.0).exp()); app.moving = true; }
@@ -71,8 +71,8 @@ pub fn paint(app: &mut App, c: &mut Canvas) -> kit::windows::core::Result<()> {
         sheet(&mut ui, app, Rect::new(middle.x, top, middle.w, (bottom - top).max(0.0)), &mut needs);
     }
     if info > 0.0 { details(&mut ui, app, Rect::new(middle.right(), 0.0, info, all.h), &mut needs); }
-    if !app.narrow { edge(&mut ui, Edge::Side, side, all.h); }
-    if info > 0.0 { edge(&mut ui, Edge::Details, middle.right(), all.h); }
+    if !app.narrow { edge(&mut ui, app, Edge::Side, side, all.h); }
+    if info > 0.0 { edge(&mut ui, app, Edge::Details, middle.right(), all.h); }
     if app.ask.is_some() { question(&mut ui, app, all); }
     if app.menu.is_some() { menu(&mut ui, app, all); }
     tip(&mut ui, app, all);
@@ -119,10 +119,12 @@ fn take_pictures(app: &mut App, c: &Canvas) {
     }
 }
 
-/// A line that can be dragged. It lights up when the mouse is on it.
-fn edge(ui: &mut Pen, edge: Edge, x: f32, h: f32) {
+/// A line that can be dragged. It lights up when the mouse is on it, and more so while it is held at its usual place.
+fn edge(ui: &mut Pen, app: &App, edge: Edge, x: f32, h: f32) {
     let act = Act::Edge(edge);
-    if ui.is_hot(&act) { ui.c.fill(Rect::new(x - 1.0, 0.0, 2.0, h), 0.0, 0xFF5C5C5C); }
+    let usual = match edge { Edge::Side => app.data.side == SIDE, Edge::Details => app.data.details == DETAILS };
+    let held = matches!(app.grab, Some(Grab::Edge(..)));
+    if ui.is_hot(&act) { ui.c.fill(Rect::new(x - 1.0, 0.0, 2.0, h), 0.0, if held && usual { 0xFFB4B4B4 } else { 0xFF5C5C5C }); }
     ui.zone(act, Rect::new(x - 1.0, 0.0, 7.0, h)).role(Role::None).no_focus().arrow();
 }
 
@@ -249,13 +251,16 @@ fn albums(ui: &mut Pen, app: &mut App, r: Rect) -> f32 {
     scroll.at = scroll.at.min(scroll.most());
     let scroll = *scroll;
     ui.clip(list);
-    // The one that is held is drawn last, on top of the others and where the mouse is.
-    let held = match (&app.grab, app.mouse) { (Some(Grab::Album { id, grip, moving: true, .. }), Some((_, y))) => Some((*id, y - grip)), _ => None };
-    let row = |ui: &Pen, y: f32| Rect::new(r.x, ui.c.snap(y), r.w - 11.0, NODE);
     for (at, one) in app.data.albums.iter().enumerate().skip((scroll.at / NODE) as usize).take(most + 1) {
-        if held.is_none_or(|(id, _)| id != one.id) { let row = row(ui, list.y + at as f32 * NODE - scroll.at); album(ui, app, one, row, false); }
+        let held = matches!(app.grab, Some(Grab::Album { id, moving: true, .. }) if id == one.id);
+        album(ui, app, one, Rect::new(r.x, ui.c.snap(list.y + at as f32 * NODE - scroll.at), r.w - 11.0, NODE), held);
     }
-    if let Some((id, y)) = held && let Some(one) = app.data.album(id) { let row = row(ui, y.min(list.bottom() - NODE).max(list.y)); album(ui, app, one, row, true); }
+    // A line between two albums shows where the one that is held would go.
+    if let Some((_, to)) = app.new_place() {
+        let y = ui.c.snap((list.y + to as f32 * NODE - scroll.at).clamp(list.y + 3.0, list.bottom() - 3.0));
+        ui.c.fill(Rect::new(r.x + 6.0, y - 1.0, r.w - 21.0, 2.0), 0.0, WHITE);
+        ui.c.fill(Rect::new(r.x + 3.0, y - 3.0, 6.0, 6.0), 3.0, WHITE);
+    }
     ui.unclip();
     scroll_bar(ui, &scroll, Pane::Albums);
     list.bottom() - r.y + if many > 0 { 14.0 } else { 6.0 }
@@ -316,8 +321,8 @@ fn tree(ui: &mut Pen, app: &mut App, r: Rect) {
 fn album(ui: &mut Pen, app: &App, album: &Album, row: Rect, held: bool) {
     let act = Act::Scope(Scope::Album(album.id));
     let (hot, current, photos) = (ui.is_hot(&act), app.scope == Scope::Album(album.id), album.photos.count());
-    let color = if current { WHITE } else if hot { INK } else { QUIET };
-    if held { ui.c.card(row, 6.0, HOVER, STRONG_LINE); } else if current || hot { ui.c.fill(row, 6.0, if current { CONTROL } else { RAISED }); }
+    let color = if held { FAINT } else if current { WHITE } else if hot { INK } else { QUIET };
+    if current || hot { ui.c.fill(row, 6.0, if current { CONTROL } else { RAISED }); }
     if app.target.as_ref() == Some(&act) { ui.c.outline(row, 6.0, WHITE, 1.0); }
     let (many, words) = (number(photos), font(11.0, FAINT));
     let w = ui.c.width(&many, words);

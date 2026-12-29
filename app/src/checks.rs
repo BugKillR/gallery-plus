@@ -288,14 +288,25 @@ fn the_lines_between_can_be_dragged() {
     drag(&mut b, Edge::Side, 60.0);
     drag(&mut b, Edge::Details, -40.0);
     assert_eq!(sheet(&b), (308.0, 360.0), "a line follows the mouse, and the other one stays");
+    // Close to where it usually is, it goes right there, and only leaves with a clear pull.
+    drag(&mut b, Edge::Side, -50.0);
+    drag(&mut b, Edge::Details, 27.0);
+    assert_eq!(sheet(&b), (248.0, 320.0));
+    drag(&mut b, Edge::Side, 12.0);
+    assert_eq!(sheet(&b), (248.0, 320.0));
+    drag(&mut b, Edge::Side, 20.0);
+    assert_eq!(sheet(&b), (268.0, 320.0));
+    drag(&mut b, Edge::Side, 40.0);
+    drag(&mut b, Edge::Details, -40.0);
+    assert_eq!(sheet(&b), (308.0, 360.0));
     b.app.close();
 
-    // It is remembered. From 70 % of the usual width to half as much again, and no further.
+    // It is remembered. From 70 % of the usual width to a quarter more, and no further.
     let mut b = { drop(b); Bench::open(&work, &home, (1700, 900), 1.0) };
     assert_eq!(sheet(&b), (308.0, 360.0));
     drag(&mut b, Edge::Side, 500.0);
     drag(&mut b, Edge::Details, -500.0);
-    assert_eq!(sheet(&b), (372.0, 480.0));
+    assert_eq!(sheet(&b), (310.0, 400.0));
     assert!(all_drawn(&b.app));
     drag(&mut b, Edge::Side, -500.0);
     drag(&mut b, Edge::Details, 500.0);
@@ -317,12 +328,12 @@ fn the_lines_between_can_be_dragged() {
     b.app.close();
     let mut b = { drop(b); Bench::open(&work, &home, (1100, 700), 1.0) };
     assert_eq!(sheet(&b), (248.0, 320.0));
-    drag(&mut b, Edge::Details, 500.0);
+    drag(&mut b, Edge::Details, 40.0);
     drag(&mut b, Edge::Side, 500.0);
-    assert_eq!(sheet(&b), (344.0, 224.0), "one can have what the other one gave away");
+    assert_eq!(sheet(&b), (288.0, 280.0), "one can have what the other one gave away");
     b.app.close();
     let b = { drop(b); Bench::open(&work, &home, (900, 700), 1.0) };
-    assert!(b.app.narrow && b.app.zone(&Act::Edge(Edge::Side)).is_none() && sheet(&b) == (64.0, 224.0));
+    assert!(b.app.narrow && b.app.zone(&Act::Edge(Edge::Side)).is_none() && sheet(&b) == (64.0, 280.0));
     nothing_wrong(&work);
 }
 
@@ -353,23 +364,31 @@ fn albums_can_be_put_in_order() {
         for step in 1..=10 { b.app.mouse_move(x, y + by * step as f32 / 10.0, None); b.settle(); }
         (x, y + by)
     };
-    let (x, y) = carry(&mut b, "One", -62.0);
+    let (x, y) = carry(&mut b, "One", -77.0);
     b.shot("order-carried");
-    assert_eq!(names(&b), "Four One Three Two", "the others make room at once");
+    assert_eq!((names(&b).as_str(), b.app.new_place()), ("Four Three Two One", Some((3, 1))), "nothing moves yet, a line shows where it would go");
     b.app.mouse_up(x, y, Button::Left);
     b.settle();
     assert_eq!((b.app.title(), names(&b)), ("Two".into(), "Four One Three Two".into()), "being carried doesn't open it");
     let (x, y) = carry(&mut b, "Four", 900.0);
+    b.shot("order-last");
     b.app.mouse_up(x, y, Button::Left);
     assert_eq!(names(&b), "One Three Two Four", "far below is the end");
+    // Right above and right below itself is where it is already.
+    for by in [-20.0, 20.0] {
+        let (x, y) = carry(&mut b, "Three", by);
+        assert_eq!(b.app.new_place(), None);
+        b.app.mouse_up(x, y, Button::Left);
+        assert_eq!(names(&b), "One Three Two Four");
+    }
 
     // Escape, and a mouse that something else takes away, leave everything as it was.
     carry(&mut b, "Four", -80.0);
     b.tap(VK_ESCAPE);
     assert_eq!((names(&b), b.app.grab.is_none()), ("One Three Two Four".into(), true));
     b.app.mouse_up(x, y, Button::Left);
-    carry(&mut b, "One", 40.0);
-    assert_eq!(names(&b), "Three One Two Four");
+    carry(&mut b, "One", 50.0);
+    assert_eq!(b.app.new_place(), Some((0, 2)));
     b.app.mouse_lost();
     b.settle();
     assert_eq!(names(&b), "One Three Two Four");
@@ -398,10 +417,10 @@ fn albums_can_be_put_in_order() {
     b.app.mouse_down(x, y, Button::Left, 1, Held::default(), None);
     let below = scroll(&b).view.bottom() + 40.0;
     b.app.mouse_move(x, below, None);
-    b.wait("the end of the list", |app| app.data.albums.last().unwrap().name == "N12");
+    b.wait("the end of the list", |app| app.scrolls[Pane::Albums as usize].at == app.scrolls[Pane::Albums as usize].most());
     b.settle();
-    assert_eq!(scroll(&b).at, scroll(&b).most());
     b.shot("order-scrolled");
+    assert_eq!(b.app.new_place(), Some((0, 16)));
     b.app.mouse_up(x, below, Button::Left);
     b.settle();
     assert!(names(&b).starts_with("N11 N10 ") && names(&b).ends_with(" Five One Three Four N12"), "{}", names(&b));

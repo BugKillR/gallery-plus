@@ -625,15 +625,16 @@ impl App {
         (side - more * part, details - also * part)
     }
 
-    /// Puts one of the lines here, as far as that is possible. The other one stays where it is.
+    /// Puts one of the lines here, as far as that is possible. Close to its usual place it goes right there, so that it is easy to put back. The other one stays where it is.
     pub fn move_edge(&mut self, edge: Edge, x: f32) {
         let (side, details) = self.widths();
         let room = self.wide - self.usual().1;
+        let near = |wide: f32, usual: f32| if (wide - usual).abs() <= 14.0 { usual } else { within(wide, usual) };
         if !self.narrow { self.data.side = side.round(); }
         self.data.details = details.round();
         match edge {
-            Edge::Side => self.data.side = within(x, SIDE).min((room - details).floor()),
-            Edge::Details => self.data.details = within(self.wide - x, DETAILS).min((room - side).floor()),
+            Edge::Side => self.data.side = near(x, SIDE).min((room - details).floor()),
+            Edge::Details => self.data.details = near(self.wide - x, DETAILS).min((room - side).floor()),
         }
         self.dirty = true;
     }

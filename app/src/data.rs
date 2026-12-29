@@ -52,7 +52,7 @@ pub struct Album { pub id: u64, pub name: String, pub photos: Arc<Marks> }
 /// How wide the side bar and the details usually are. The user can make them wider or narrower, but only so far.
 pub const SIDE: f32 = 248.0;
 pub const DETAILS: f32 = 320.0;
-pub fn within(wide: f32, usual: f32) -> f32 { wide.round().clamp((usual * 0.7).ceil(), usual * 1.5) }
+pub fn within(wide: f32, usual: f32) -> f32 { wide.round().clamp((usual * 0.7).ceil(), usual * 1.25) }
 
 pub struct Data {
     pub folder: String, pub last_folder: Option<String>, pub sort: Sort, pub tile: TileSize,
@@ -222,7 +222,7 @@ mod tests {
         let after = open();
         assert_eq!((after.sort, after.tile, after.last_folder.as_deref()), (Sort::Size, TileSize::Large, Some("C:\\ışık")));
         assert_eq!((after.volume, after.muted, after.folders_on_top, after.side, after.details), (0.35, true, false, 300.0, 230.0));
-        assert_eq!([within(10.0, SIDE), within(9000.0, SIDE), within(10.0, DETAILS), within(9000.0, DETAILS)], [174.0, 372.0, 224.0, 480.0]);
+        assert_eq!([within(10.0, SIDE), within(9000.0, SIDE), within(10.0, DETAILS), within(9000.0, DETAILS)], [174.0, 310.0, 224.0, 400.0]);
         // As the first version wrote them.
         std::fs::write(join(&work, "settings.json"), "{\r\n  \"LastFolder\": \"C:\\\\Users\",\r\n  \"Sort\": \"Oldest\",\r\n  \"TileSize\": \"Small\"\r\n}").unwrap();
         assert_eq!((open().sort, open().tile, open().volume, open().muted, open().folders_on_top), (Sort::Oldest, TileSize::Small, 1.0, false, true));

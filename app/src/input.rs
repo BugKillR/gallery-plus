@@ -20,8 +20,8 @@ pub enum Grab {
     Thumb(Pane, f32, f32),
     /// One of the lines between the parts of the window, and how far beside it the mouse is.
     Edge(Edge, f32),
-    /// An album: where it was pressed, how far below its upper end, and whether it is on its way to another place.
-    Album { id: u64, from: (f32, f32), grip: f32, moving: bool },
+    /// An album, where it was pressed, and whether it is on its way to another place.
+    Album { id: u64, from: (f32, f32), moving: bool },
     Stage, Seek, Volume, Text, Press,
 }
 
@@ -120,14 +120,13 @@ impl App {
                 self.dirty = true;
             }
             Some(Grab::Edge(edge, beside)) => self.move_edge(edge, x - beside),
-            Some(Grab::Album { id, from, grip, moving }) => {
+            Some(Grab::Album { id, from, moving }) => {
                 if !moving {
                     if (x - from.0).abs() < least() && (y - from.1).abs() < least() { return; }
                     self.down = None;
                     self.hide_tip();
-                    self.grab = Some(Grab::Album { id, from, grip, moving: true });
+                    self.grab = Some(Grab::Album { id, from, moving: true });
                 }
-                self.carry_album(0.0);
                 self.dirty = true;
             }
             Some(Grab::Stage) => self.drag_to((x, y)),
@@ -144,17 +143,25 @@ impl App {
         if let Some(Act::Menu(at)) = self.hot && let Some(menu) = &mut self.menu && menu.chosen != Some(at) { menu.chosen = Some(at); self.dirty = true; }
     }
 
-    /// Puts the album that is held where the mouse is, and the others make room. Beyond the ends of a long list, that scrolls.
-    pub fn carry_album(&mut self, seconds: f32) {
-        let (&Some(Grab::Album { id, grip, moving: true, .. }), Some((_, y))) = (&self.grab, self.mouse) else { return };
-        let Some(at) = self.data.albums.iter().position(|album| album.id == id) else { return };
+    /// Where the album that is held is now, and between which others it goes if it is let go here: before the one at this place.
+    /// None if none is held, or if it would stay where it is.
+    pub fn new_place(&self) -> Option<(usize, usize)> {
+        let (&Some(Grab::Album { id, moving: true, .. }), Some((_, y))) = (&self.grab, self.mouse) else { return None };
+        let at = self.data.albums.iter().position(|album| album.id == id)?;
+        let scroll = &self.scrolls[Pane::Albums as usize];
+        let to = (((y - scroll.view.y + scroll.at) / NODE).round().max(0.0) as usize).min(self.data.albums.len());
+        (to != at && to != at + 1).then_some((at, to))
+    }
+
+    /// Scrolls a long list of albums while one is held at its upper or lower end, or beyond.
+    pub fn scroll_albums(&mut self, seconds: f32) {
+        let (Some(Grab::Album { moving: true, .. }), Some((_, y))) = (&self.grab, self.mouse) else { return };
         let scroll = &mut self.scrolls[Pane::Albums as usize];
-        let (top, view, was) = (y - grip, scroll.view, scroll.at);
-        let beyond = (top - view.y).min(0.0) + (top + NODE - view.bottom()).max(0.0);
-        if beyond != 0.0 { scroll.jump(was + (beyond * 15.0).clamp(-700.0, 700.0) * seconds); }
-        self.moving |= scroll.at != was || beyond != 0.0 && scroll.at > 0.0 && scroll.at < scroll.most();
-        let to = (((top - view.y + scroll.at) / NODE).round().max(0.0) as usize).min(self.data.albums.len() - 1);
-        if to != at { let album = self.data.albums.remove(at); self.data.albums.insert(to, album); }
+        let beyond = (y - scroll.view.y - 8.0).min(0.0) + (y - scroll.view.bottom() + 8.0).max(0.0);
+        let more = if beyond < 0.0 { scroll.at > 0.0 } else { beyond > 0.0 && scroll.at < scroll.most() };
+        if !more { return; }
+        scroll.jump(scroll.at + (beyond * 15.0).clamp(-700.0, 700.0) * seconds);
+        self.moving = true;
     }
 
     pub fn mouse_leave(&mut self) { if self.grab.is_none() { self.mouse = None; self.look_under_mouse(); } }
@@ -221,8 +228,7 @@ impl App {
                 return true;
             }
             Act::Scope(Scope::Album(id)) => {
-                let scroll = &self.scrolls[Pane::Albums as usize];
-                self.grab = Some(Grab::Album { id, from: (x, y), grip: (y - scroll.view.y + scroll.at).rem_euclid(NODE), moving: false });
+                self.grab = Some(Grab::Album { id, from: (x, y), moving: false });
                 self.down = Some(act);
                 return true;
             }
@@ -253,10 +259,15 @@ impl App {
         if let Some(auto) = &mut self.auto { if button == Button::Middle { auto.held = false; if auto.moved { self.stop_auto(); } } return; }
         if button != Button::Left { return; }
         self.dirty = true;
+        let place = self.new_place();
         match self.grab.take() {
             Some(Grab::Stage) => self.let_go(),
             Some(Grab::Volume | Grab::Edge(..)) => self.data.save_settings(),
-            Some(Grab::Album { moving: true, .. }) => self.data.keep_album_order(),
+            Some(Grab::Album { moving: true, .. }) => if let Some((at, to)) = place {
+                let album = self.data.albums.remove(at);
+                self.data.albums.insert(if to > at { to - 1 } else { to }, album);
+                self.data.keep_album_order();
+            }
             Some(Grab::Album { id, .. }) => { self.down = None; self.run(Act::Scope(Scope::Album(id))); }
             Some(Grab::Press) => {
                 self.look_under_mouse();
@@ -272,8 +283,6 @@ impl App {
         match self.grab.take() {
             Some(Grab::Stage) => self.lose_hold(),
             Some(Grab::Edge(..)) => self.data.save_settings(),
-            // As they were before.
-            Some(Grab::Album { moving: true, .. }) => self.data.read_albums(),
             _ => {}
         }
         self.down = None;
