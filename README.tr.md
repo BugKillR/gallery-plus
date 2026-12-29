@@ -17,7 +17,7 @@ Uygulamanın arayüzü İngilizcedir.
 - **Favoriler:** Beğendiğiniz her fotoğrafa bir kalp. Kalpler klasörlerin küçük resimlerinde de görünür, hepsi tek sayfada toplanır
 - **Albümler** her klasörden fotoğrafı bir ad altında toplar, örneğin paylaşmak istediklerinizi. Dosyalar yerinde kalır, hiçbir şey kopyalanmaz
 - **Sabitlenmiş klasörler** kenar çubuğunun en üstünde durur
-- **Klasörler** fotoğrafların üstünde ya da oluşturuldukları günde, fotoğrafların arasında durur. **Folders on top** (klasörler üstte) düğmesiyle seçersiniz, uygulama bunu hatırlar
+- **Klasörler** fotoğrafların üstünde ya da oluşturuldukları günde, fotoğrafların arasında durur. **Folders on top** (klasörler üstte) düğmesiyle seçersiniz, uygulama bunu hatırlar. İçinde hiç fotoğraf ya da video olmayan klasörler burada görünmez, yalnızca yan çubukta durur
 - **Videolar** uygulamanın içinde oynar. Ses ayarı vardır ve son seviyeyi hatırlar
 - Fotoğraf ve videoları 90 derece sağa ya da sola **döndürür**, dosyaları değiştirmez
 - Taşır, kopyalar, yeniden adlandırır ve siler. JPEG ile RAW dosyası hep birlikte gider. Silinenler Geri Dönüşüm Kutusu'na düşer, Ctrl+Z taşımayı geri alır

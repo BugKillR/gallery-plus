@@ -114,8 +114,8 @@ fn a_folder_is_shown() {
     assert!(b.app.photos[b.photo("DSCF2133")].film().is_some(), "every photo's film simulation is known in the end, so that it can be found");
     let minis = |b: &Bench, i: usize| b.app.folders[i].minis.len();
     assert_eq!((minis(&b, 4), minis(&b, 3), minis(&b, 0)), (4, 2, 0), "a folder shows four of its pictures, or what is in the folders inside");
-    assert_eq!(b.app.folders[0].contents().as_deref(), Some("No photos"));
-    assert!(b.app.detail.starts_with("14 photos, 5 folders, "), "{}", b.app.detail);
+    assert!(b.app.folders[0].bare && b.app.place_of(Tile::Folder(0)).is_none() && b.app.folder_tiles == 4, "a folder without photos isn't shown");
+    assert!(b.app.detail.starts_with("14 photos, 4 folders, "), "nor counted: {}", b.app.detail);
 
     // Hearts
     for name in ["DSCF2146", "DSCF2144", "DSCF2139"] { let photo = b.photo(name); b.app.set_favorite(&[photo], true); }
@@ -213,7 +213,7 @@ fn a_folder_is_shown() {
     let sheet = Pane::Sheet as usize;
     assert_eq!(b.app.scrolls[sheet].at, b.app.scrolls[sheet].most(), "the last photo is scrolled into view");
     b.tap(VK_HOME);
-    assert_eq!((b.app.current, b.app.scrolls[sheet].at), (Some(Tile::Folder(0)), 0.0));
+    assert_eq!((b.app.current, b.app.scrolls[sheet].at), (Some(Tile::Folder(1)), 0.0));
     let (x, y) = b.place(&Act::Sheet).center();
     b.app.wheel(x, y, -2.0, Held::default());
     b.settle();
@@ -269,6 +269,74 @@ fn a_folder_is_shown() {
 }
 
 #[test]
+fn folders_without_photos_are_left_out() {
+    let work = samples::scratch("bare");
+    let home = samples::trip(&work);
+    // Folders in folders without a photo at the end, only other files, a video far down, and a photo that is hidden from everyone.
+    std::fs::create_dir_all(join(&home, "Projects\\one\\src")).unwrap();
+    samples::put(&home, "Projects\\one\\src\\notes.txt", Some(b"words"), None);
+    samples::put(&home, "Papers\\bill.pdf", Some(b"words"), None);
+    samples::put(&home, "Trips\\2026\\May\\walk.mp4", Some(b"film"), None);
+    std::fs::create_dir_all(join(&home, "Trips\\2027")).unwrap();
+    let mut b = Bench::open(&work, &home, (1440, 850), 1.25);
+    let shown = |b: &Bench| b.app.tiles.iter().filter_map(|tile| match tile { Tile::Folder(i) => Some(b.app.folders[*i].entry.name.clone()), _ => None }).collect::<Vec<_>>();
+    assert_eq!(shown(&b), ["Old town", "Prints", "Snow", "Temples", "Trips"], "only those with a photo or video somewhere inside");
+    let trips = b.app.folders.iter().position(|folder| folder.entry.name == "Trips").unwrap();
+    assert_eq!(b.app.folders[trips].contents().as_deref(), Some("1 folder"), "and the others don't count");
+    assert!(b.app.detail.starts_with("14 photos, 5 folders, "), "{}", b.app.detail);
+    b.shot("bare-left-out");
+
+    // Something arrives, close by and far down.
+    samples::put(&home, "Papers\\scan.jpg", Some(&samples::picture(4, 300, 200)), None);
+    b.app.come_back();
+    b.wait("the folder that has a photo now", |app| app.detail.starts_with("14 photos, 6 folders, "));
+    b.settle();
+    samples::put(&home, "Projects\\one\\src\\logo.png", Some(&samples::picture(4, 300, 200)), None);
+    b.app.reload();
+    let columns = b.app.columns;
+    b.app.set_columns(columns + 1);
+    b.app.set_columns(columns);
+    assert!(b.app.rows.is_empty(), "a window that changes its size meanwhile does no harm");
+    b.settle();
+    assert_eq!(shown(&b), ["Old town", "Papers", "Prints", "Projects", "Snow", "Temples", "Trips"]);
+
+    // The last photo leaves while its folder is the chosen one.
+    let papers = b.app.folders.iter().position(|folder| folder.entry.name == "Papers").unwrap();
+    b.app.choose(Tile::Folder(papers), true);
+    b.settle();
+    std::fs::remove_file(join(&home, "Papers\\scan.jpg")).unwrap();
+    b.app.come_back();
+    b.wait("the folder to go", |app| app.detail.starts_with("14 photos, 6 folders, "));
+    b.settle();
+    assert!(!shown(&b).contains(&"Papers".into()) && b.app.current.is_some_and(|tile| b.app.place_of(tile).is_some()), "what is chosen is always there");
+
+    // If it only turns out late, when the tile is drawn.
+    let snow = b.app.folders.iter().position(|folder| folder.entry.name == "Snow").unwrap();
+    b.app.choose(Tile::Folder(snow), true);
+    let id = b.app.folders[snow].id;
+    b.app.post.send(crate::desk::Message::Glance(id, Ok(Default::default())));
+    b.settle();
+    assert!(!shown(&b).contains(&"Snow".into()) && b.app.detail.starts_with("14 photos, 5 folders, "));
+    assert!(matches!(b.app.current, Some(Tile::Folder(i)) if b.app.folders[i].entry.name == "Temples"), "the next one is chosen");
+
+    // A folder with nothing but such folders says so. One that was made here stays, because it is about to be filled.
+    b.app.open_folder(&join(&home, "Projects\\one"), None);
+    b.settle();
+    std::fs::remove_file(join(&home, "Projects\\one\\src\\logo.png")).unwrap();
+    b.app.come_back();
+    b.wait("an empty page", |app| app.tiles.is_empty());
+    b.shot("bare-nothing-else");
+    b.key(VK_N, Held { ctrl: true, shift: true, alt: false });
+    b.write("Best of");
+    b.tap(VK_RETURN);
+    b.settle();
+    b.click(&Act::Reload);
+    b.settle();
+    assert_eq!(shown(&b), ["Best of"]);
+    nothing_wrong(&work);
+}
+
+#[test]
 fn folders_can_be_among_the_photos() {
     let work = samples::scratch("folders");
     let home = samples::trip(&work);
@@ -284,16 +352,16 @@ fn folders_can_be_among_the_photos() {
         }
         _ => None,
     }).collect::<Vec<_>>();
-    assert!(b.app.data.folders_on_top && days(&b)[0].starts_with("Folders: Empty, Old town, Prints, Snow, Temples + 0"), "on top at first: {:?}", days(&b));
+    assert!(b.app.data.folders_on_top && days(&b)[0].starts_with("Folders: Old town, Prints, Snow, Temples + 0"), "on top at first: {:?}", days(&b));
     b.shot("folders-on-top");
     let photo = b.photo("DSCF2146");
     b.app.choose(Tile::Photo(photo), true);
     b.click(&Act::FoldersOnTop);
     b.shot("folders-among");
     assert_eq!(days(&b), [
-        "Tuesday, 29 December 2026: Old town + 0", "Saturday, 26 December 2026: Temples + 6, all", "Friday, 25 December 2026: Prints + 0", "Thursday, 24 December 2026:  + 8, all", "Sunday, 20 December 2026: Snow, Empty + 0",
+        "Tuesday, 29 December 2026: Old town + 0", "Saturday, 26 December 2026: Temples + 6, all", "Friday, 25 December 2026: Prints + 0", "Thursday, 24 December 2026:  + 8, all", "Sunday, 20 December 2026: Snow + 0",
     ], "each one is on the day it was created");
-    assert_eq!((b.app.current, b.names().len(), b.app.detail.starts_with("14 photos, 5 folders, ")), (Some(Tile::Photo(photo)), 14, true), "what was chosen stays, and no photo is lost");
+    assert_eq!((b.app.current, b.names().len(), b.app.detail.starts_with("14 photos, 4 folders, ")), (Some(Tile::Photo(photo)), 14, true), "what was chosen stays, and no photo is lost");
     assert!(all_drawn(&b.app));
     let order = |b: &Bench| b.app.tiles.iter().map(|tile| match tile { Tile::Photo(i) => b.app.photos[*i].files[0].modified, Tile::Folder(i) => b.app.folders[*i].entry.created }).collect::<Vec<_>>();
     assert!(order(&b).is_sorted_by(|a, b| a >= b), "by the time too, within a day");
@@ -334,9 +402,9 @@ fn folders_can_be_among_the_photos() {
 
     // The other orders, the filters and the search
     b.click(&Act::Sort(Sort::Oldest));
-    assert!(order(&b).is_sorted() && days(&b)[0] == "Sunday, 20 December 2026: Empty, Snow + 0", "{:?}", days(&b));
+    assert!(order(&b).is_sorted() && days(&b)[0] == "Sunday, 20 December 2026: Snow + 0", "{:?}", days(&b));
     b.click(&Act::Sort(Sort::Name));
-    assert_eq!(days(&b), ["Folders and photos: Empty, Old town, Prints, Snow, Temples + 14, all"]);
+    assert_eq!(days(&b), ["Folders and photos: Old town, Prints, Snow, Temples + 14, all"]);
     assert_eq!(b.app.tiles[0], Tile::Photo(b.photo("DSCF2133")), "by name, all of them together");
     b.click(&Act::Sort(Sort::Size));
     assert!(b.app.tiles[14..].iter().all(|tile| matches!(tile, Tile::Folder(_))), "a folder has no size, so it comes last");

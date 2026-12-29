@@ -15,7 +15,7 @@ most at the top, and see the film simulation recipe of every Fujifilm photo.
 - **Favorites:** a heart on every photo you like, also on the small pictures of folders, and all of them together on one page
 - **Albums** gather photos from any folder under a name, for example the ones you want to share. The files stay where they are, and nothing is copied
 - **Pinned folders** at the top of the side bar
-- **Folders** stand above the photos, or among them on the day they were created. **Folders on top** switches between the two, and the app remembers it
+- **Folders** stand above the photos, or among them on the day they were created. **Folders on top** switches between the two, and the app remembers it. A folder without a photo or video anywhere in it isn't shown there, only in the side bar
 - **Videos** play right in the app, with a volume control that remembers how loud you like it
 - **Turns** photos and videos by 90 degrees to the left or right, without changing the files
 - Moves, copies, renames and deletes, with a JPEG and its RAW file always together. Deleted files go to the Recycle Bin, and Ctrl+Z takes a move back

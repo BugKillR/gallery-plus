@@ -18,7 +18,7 @@ use kit::windows::Win32::Foundation::HWND;
 use kit::windows::Win32::UI::Shell::{FOLDERID_Pictures, FOLDERID_Profile};
 use kit::windows::core::HSTRING;
 use kit::{Picture, Pixels, Rect};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -114,6 +114,8 @@ pub struct Folder {
     pub glance: Option<Glance>,
     /// It couldn't be looked into, so it isn't tried again until the folder is reloaded.
     pub closed: bool, pub minis: Vec<Mini>,
+    /// Without a photo or video anywhere in it, so it isn't shown.
+    pub bare: bool,
 }
 
 impl Folder {
@@ -234,6 +236,8 @@ pub struct App {
     // What is there
     ids: u32,
     pub folders: Vec<Folder>,
+    /// New folders that were made here. They are shown even while there is nothing in them.
+    pub made: HashSet<String>,
     pub photos: Vec<Photo>,
     photo_at: HashMap<u32, usize>,
     pub tiles: Vec<Tile>,
@@ -291,7 +295,7 @@ impl App {
             data, post, window: HWND::default(), after: Vec::new(), dirty: true, moving: false, lively: kit::system::moves(), timers: Vec::new(), frame: 0, drawn: Instant::now(),
             folder: String::new(), scope: Scope::Folder, back: Vec::new(), forward: Vec::new(), visit: 0, listing: 0, cancel: Default::default(), at: None, watch: None,
             listed: false, detail: String::new(), trouble: None, missing: 0, space: None,
-            ids: 0, folders: Vec::new(), photos: Vec::new(), photo_at: HashMap::new(), tiles: Vec::new(), folder_tiles: 0, rows: Vec::new(), columns: 1, show: Show::All, search: Edit::new(200),
+            ids: 0, folders: Vec::new(), made: HashSet::new(), photos: Vec::new(), photo_at: HashMap::new(), tiles: Vec::new(), folder_tiles: 0, rows: Vec::new(), columns: 1, show: Show::All, search: Edit::new(200),
             current: None, reveal: None, fresh: Vec::new(), info_small: Default::default(), hearts,
             job: None, job_count: (0, false), bar: Bar::Choose, undo: Undo::Nothing, ask: None, update: None, fetching: None, source: Source::default(), copied: None, recycle: Arc::new(|paths, owner| crate::shell::recycle(paths, owner)),
             zones: Vec::new(), mouse: None, hot: None, down: None, grab: None, focus: Focus::Sheet, menu: None, auto: None, target: None, tip: None, blink: true, pops: Vec::new(),
@@ -466,6 +470,9 @@ impl App {
         self.list(at);
     }
 
+    /// The window is in use again. Windows only tells about changes right in this folder, but another program may have put photos into the folders inside, or taken them away.
+    pub fn come_back(&mut self) { if self.listed && self.scope == Scope::Folder && !self.folders.is_empty() { self.set(Timer::Watch, 1); } }
+
     pub fn list(&mut self, at: Option<String>) {
         // An earlier wish still counts if this one has none.
         if at.is_some() { self.at = at; }
@@ -474,7 +481,11 @@ impl App {
         let (marks, gathered) = (self.data.all_marks(), self.gathered());
         std::thread::spawn(move || {
             let found = match scope {
-                Scope::Folder => media::list(&folder),
+                Scope::Folder => media::list(&folder).map(|mut found| {
+                    // Nearly always done at once. What takes longer is found out when its tile is drawn.
+                    found.holds = media::which_hold(&found.folders, &cancel, Duration::from_millis(400), 8);
+                    found
+                }),
                 Scope::Deep => { let tell = post.clone(); media::list_deep(&folder, &cancel, &|files| tell.send(Message::Counting(listing, files))) }
                 Scope::Favorites | Scope::Album(_) => Ok(media::list_marked(&gathered, &cancel)),
             };
@@ -525,11 +536,16 @@ impl App {
         self.photo_at = self.photos.iter().enumerate().map(|(i, photo)| (photo.id, i)).collect();
 
         let mut before: HashMap<String, Folder> = std::mem::take(&mut self.folders).into_iter().map(|folder| (key(&folder.entry.path), folder)).collect();
-        for entry in found.folders {
-            let folder = match before.remove(&key(&entry.path)) {
+        for (entry, holds) in found.folders.into_iter().zip(found.holds.into_iter().chain(std::iter::repeat(None))) {
+            let mut folder = match before.remove(&key(&entry.path)) {
                 Some(known) if known.entry == entry => known,
-                _ => Folder { id: self.id(), hearts: self.data.favorites.count_in(&entry.path), entry, glance: None, closed: false, minis: Vec::new() },
+                _ => Folder { id: self.id(), hearts: self.data.favorites.count_in(&entry.path), entry, glance: None, closed: false, minis: Vec::new(), bare: false },
             };
+            if let Some(holds) = holds {
+                // Something arrived deep inside, so what was seen before no longer counts.
+                if holds && folder.bare { folder.glance = None; }
+                folder.bare = !holds && !self.made.contains(&key(&folder.entry.path));
+            }
             self.folders.push(folder);
         }
         self.describe();
@@ -559,7 +575,7 @@ impl App {
         let hearts = if everywhere { 0 } else { self.photos.iter().filter(|photo| photo.favorite).count() };
         let some = |number: usize, noun: &str| (number > 0).then(|| count(number, noun));
         self.detail = crate::words::join([
-            Some(count(self.photos.len(), if everywhere { "favorite" } else { "photo" })), some(self.folders.len(), "folder"),
+            Some(count(self.photos.len(), if everywhere { "favorite" } else { "photo" })), some(self.folders.iter().filter(|folder| !folder.bare).count(), "folder"),
             (!self.photos.is_empty()).then(|| size(self.photos.iter().map(Photo::bytes).sum())), some(hearts, "favorite"),
             (self.missing > 0).then(|| format!("{} can't be found right now", number(self.missing))),
         ]);
@@ -581,7 +597,10 @@ impl App {
         self.folders.clear();
         self.tiles.clear();
         self.rows.clear();
+        self.folder_tiles = 0;
         self.current = match self.current { Some(Tile::Folder(_)) => None, other => other };
+        // As in go(), so that nothing flickers.
+        self.set(Timer::Hold, 90);
         self.refresh();
         self.focus = Focus::Sheet;
     }
@@ -612,7 +631,7 @@ impl App {
         let mut seen = vec![false; self.photos.len()];
         for &i in &photos { seen[i] = true; }
 
-        let folders = (0..self.folders.len()).filter(|&i| self.show == Show::All && (words.is_empty() || fits(&self.folders[i].entry.name))).map(Tile::Folder);
+        let folders = (0..self.folders.len()).filter(|&i| self.show == Show::All && !self.folders[i].bare && (words.is_empty() || fits(&self.folders[i].entry.name))).map(Tile::Folder);
         let (mut tiles, mut sorted): (Vec<Tile>, Vec<Tile>) = if self.data.folders_on_top { (folders.collect(), Vec::new()) } else { (Vec::new(), folders.collect()) };
         self.folder_tiles = tiles.len();
         sorted.extend(photos.into_iter().map(Tile::Photo));
@@ -766,13 +785,25 @@ impl App {
             Ok(glance) => {
                 let (favorites, turns) = (&self.data.favorites, &self.data.turns);
                 self.folders[i].minis = glance.best.iter().map(|file| { let shot = std::slice::from_ref(file); Mini { file: file.clone(), favorite: favorites.contains(shot), turn: turns.turn_of(shot), small: Small::default() } }).collect();
+                let bare = (glance.photos, glance.folders) == (0, 0) && !self.made.contains(&key(&self.folders[i].entry.path));
                 self.folders[i].glance = Some(glance);
+                if bare { self.leave_out(i); }
             }
             Err(error) => {
                 self.folders[i].closed = true;
                 self.data.log(&format!("Looking into {} failed: {error}", self.folders[i].entry.path));
             }
         }
+    }
+
+    /// Takes a folder off the sheet, once it is clear that there are no photos in it.
+    fn leave_out(&mut self, i: usize) {
+        self.folders[i].bare = true;
+        let place = self.current.and_then(|tile| self.place_of(tile));
+        self.describe();
+        self.filter(true);
+        if self.current != Some(Tile::Folder(i)) { return; }
+        match place.and_then(|place| self.tiles.get(place.min(self.tiles.len().checked_sub(1)?)).copied()) { Some(next) => self.choose(next, false), None => self.leave() }
     }
 
     pub fn small_mut(&mut self, key: SmallKey) -> Option<&mut Small> {

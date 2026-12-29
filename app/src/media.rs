@@ -6,12 +6,13 @@ use kit::windows::Win32::Storage::FileSystem::*;
 use kit::windows::Win32::UI::Shell::StrCmpLogicalW;
 use kit::windows::core::HSTRING;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::os::windows::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as Order};
 use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Kind { None, Jpeg, Heif, Raw, Picture, Video }
@@ -26,11 +27,11 @@ pub type Shot = Vec<MediaFile>;
 #[derive(Clone, PartialEq, Debug)]
 pub struct FolderEntry { pub path: String, pub name: String, pub created: Ticks, pub modified: Ticks }
 
-/// What was found in a place.
+/// What was found in a place. `holds` says for each folder whether there are photos in it, as far as that is known.
 #[derive(Default, Debug)]
-pub struct Listing { pub folders: Vec<FolderEntry>, pub shots: Vec<Shot>, pub missing: usize }
+pub struct Listing { pub folders: Vec<FolderEntry>, pub holds: Vec<Option<bool>>, pub shots: Vec<Shot>, pub missing: usize }
 
-/// A folder at a glance: what its tile shows.
+/// A folder at a glance: what its tile shows. Folders without photos don't count.
 #[derive(Clone, Default, Debug)]
 pub struct Glance { pub photos: usize, pub folders: usize, pub best: Vec<MediaFile> }
 
@@ -146,12 +147,62 @@ pub fn files(folder: &str) -> io::Result<Vec<MediaFile>> {
     Ok(found)
 }
 
-/// What is in a folder. None if it was cancelled.
+/// Whether there is a photo or video in a folder or anywhere below it. None if that isn't clear in time, or if it can't be opened.
+fn holds_photos(folder: &str, cancel: &AtomicBool, until: Instant) -> Option<bool> {
+    // What is close is looked at first, because that is where photos usually are.
+    let mut todo = VecDeque::from([(folder.to_owned(), 0)]);
+    let mut entries = std::fs::read_dir(folder).ok();
+    entries.as_ref()?;
+    while let Some((folder, depth)) = todo.pop_front() {
+        // Folders inside that the user may not open have nothing to show.
+        let Some(entries) = entries.take().or_else(|| std::fs::read_dir(&folder).ok()) else { continue };
+        for entry in entries.flatten() {
+            if cancel.load(Order::Relaxed) || Instant::now() >= until { return None; }
+            let (Ok(about), Ok(kind)) = (entry.metadata(), entry.file_type()) else { continue };
+            if about.file_attributes() & HIDDEN != 0 { continue; }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if about.file_attributes() & FILE_ATTRIBUTE_DIRECTORY.0 == 0 { if kind_of(&name) != Kind::None { return Some(true); } }
+            else if !kind.is_symlink_dir() && depth < 32 { todo.push_back((join(&folder, &name), depth + 1)); }
+        }
+    }
+    Some(false)
+}
+
+/// The same for several folders at once, within this time for all of them.
+pub fn which_hold(folders: &[FolderEntry], cancel: &AtomicBool, time: Duration, threads: usize) -> Vec<Option<bool>> {
+    let end = Instant::now() + time;
+    let mut holds = vec![None; folders.len()];
+    // First a short look at each, so that a few huge ones don't use up the time of all others.
+    for each in [time / 8, time] {
+        let open: Vec<usize> = (0..folders.len()).filter(|&i| holds[i].is_none()).collect();
+        let next = AtomicUsize::new(0);
+        let work = || {
+            let mut found = Vec::new();
+            while let Some(&i) = open.get(next.fetch_add(1, Order::Relaxed)) {
+                let now = Instant::now();
+                if now >= end { break; }
+                found.push((i, holds_photos(&folders[i].path, cancel, end.min(now + each))));
+            }
+            found
+        };
+        let found: Vec<(usize, Option<bool>)> = std::thread::scope(|scope| {
+            let helpers: Vec<_> = (1..threads.min(open.len())).map(|_| scope.spawn(work)).collect();
+            let mut all = work();
+            for helper in helpers { all.append(&mut helper.join().unwrap_or_default()); }
+            all
+        });
+        for (i, found) in found { holds[i] = found; }
+    }
+    holds
+}
+
+/// What is in a folder.
 pub fn list(folder: &str) -> io::Result<Listing> {
     let (mut found, mut inner) = (Vec::new(), Vec::new());
     read(folder, |file| found.push(file), |entry, _| inner.push(entry))?;
     sort_by_name(&mut inner);
-    Ok(Listing { folders: inner, shots: group(found), missing: 0 })
+    Ok(Listing { folders: inner, shots: group(found), ..Default::default() })
 }
 
 /// Everything in a folder and in the folders inside. Several are read at once, because most of the time goes into waiting for the drive.
@@ -188,7 +239,7 @@ pub fn list_deep(folder: &str, cancel: &AtomicBool, progress: &(dyn Fn(usize) + 
         for helper in helpers { all.append(&mut helper.join().unwrap_or_default()); }
         all
     });
-    Ok(Listing { folders: Vec::new(), shots: group(all), missing: 0 })
+    Ok(Listing { shots: group(all), ..Default::default() })
 }
 
 /// The favorites or what is in an album, wherever that is. Folders are read, so that a RAW file finds its JPEG.
@@ -204,7 +255,7 @@ pub fn list_marked(favorites: &Marks, cancel: &AtomicBool) -> Listing {
         shots.extend(group(found).into_iter().filter(|shot| favorites.contains(shot)));
     }
     let missing = favorites.count().saturating_sub(shots.len());
-    Listing { folders: Vec::new(), shots, missing }
+    Listing { shots, missing, ..Default::default() }
 }
 
 /// The photos that these files belong to, and those in these folders.
@@ -255,7 +306,9 @@ pub fn look_into(folder: &str, favorites: &Marks) -> io::Result<Glance> {
         shots.sort_by_key(|shot| (!favorites.contains(shot), -shot[0].modified));
         shots.into_iter().take(most).map(|mut shot| shot.swap_remove(0)).collect()
     };
-    let found = list(folder)?;
+    let mut found = list(folder)?;
+    let mut holds = which_hold(&found.folders, &AtomicBool::new(false), Duration::from_secs(2), 1).into_iter();
+    found.folders.retain(|_| holds.next().flatten() != Some(false));
     let (photos, count) = (found.shots.len(), found.folders.len());
     let mut best = pick(found.shots, ENOUGH);
     for inner in found.folders.iter().take(12) {
@@ -294,6 +347,20 @@ pub fn drives() -> Vec<(String, String)> {
 mod tests {
     use super::*;
     use crate::samples::{put, scratch};
+
+    /// Only prints numbers.
+    #[test]
+    #[ignore = "needs folders, given in GALLERY_PROBE"]
+    fn looking_for_photos_is_quick() {
+        for folder in std::env::var("GALLERY_PROBE").unwrap().split(';') {
+            let start = Instant::now();
+            let found = list(folder).unwrap();
+            let listed = start.elapsed();
+            let holds = which_hold(&found.folders, &AtomicBool::new(false), Duration::from_millis(400), 8);
+            let of = |what| holds.iter().filter(|&&one| one == what).count();
+            println!("{} folders: {} with photos, {} without, {} unclear; listed in {listed:?}, looked into in {:?}", holds.len(), of(Some(true)), of(Some(false)), of(None), start.elapsed() - listed);
+        }
+    }
 
     #[test]
     fn files_of_one_shot_are_together() {

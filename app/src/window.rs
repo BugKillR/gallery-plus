@@ -315,6 +315,7 @@ fn handle(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
         // A card or memory stick came or went.
         WM_DEVICECHANGE => { with(|shell| shell.app.read_roots()); result = None; }
         WM_SETTINGCHANGE => { with(|shell| shell.app.lively = moves()); result = None; }
+        WM_SETFOCUS => { with(|shell| shell.app.come_back()); }
         WM_KILLFOCUS => { with(|shell| { shell.app.close_menu(); shell.app.stop_auto(); }); }
         WM_CLOSE => { if with(|shell| shell.app.close()) == Some(true) { unsafe { let _ = DestroyWindow(window); } return done; } }
         WM_DESTROY => { unsafe { let _ = RevokeDragDrop(window); kit::access::close(window); PostQuitMessage(0); } return done; }
@@ -451,7 +452,7 @@ mod tests {
         let home = samples::trip(&work);
         unsafe { let _ = OleInitialize(None); }
         let bench = Bench::open(&work, &home, (1440, 850), 1.0);
-        let folder = bench.app.folders.iter().position(|folder| folder.entry.name == "Empty").unwrap();
+        let folder = bench.app.folders.iter().position(|folder| folder.entry.name == "Prints").unwrap();
         let (x, y) = bench.place(&Act::Tile(Tile::Folder(folder))).center();
         let photo = bench.photo("DSCF2146");
         let files = bench.app.load_of(photo);
@@ -484,7 +485,7 @@ mod tests {
         assert_eq!(effect, DROPEFFECT_NONE, "the other program must not delete the files, as they are moved here");
         let mut bench = stand_out();
         bench.settle();
-        assert!(exists(&join(&home, "Empty\\DSCF2146.JPG")) && exists(&join(&home, "Empty\\DSCF2146.RAF")) && !exists(&files[0]));
+        assert!(exists(&join(&home, "Prints\\DSCF2146.JPG")) && exists(&join(&home, "Prints\\DSCF2146.RAF")) && !exists(&files[0]));
         assert_eq!(bench.app.target, None);
         unsafe { let _ = DestroyWindow(window); }
     }

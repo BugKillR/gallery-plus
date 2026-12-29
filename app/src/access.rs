@@ -130,7 +130,7 @@ mod tests {
         walk(window);
         window = go_on(window);
         let all: Vec<String> = walk(window).into_iter().map(|one| one.1).collect();
-        for name in ["This folder", "Search here", "Folder Empty, No photos", "DSCF2146, JPEG + RAW, 464 KB, Classic Chrome", "Winter in Kyoto", "Tick photos to work with several at once"] { assert!(all.iter().any(|one| one == name), "{name} is missing in {all:?}"); }
+        for name in ["This folder", "Search here", "Folder Old town, 3 photos", "DSCF2146, JPEG + RAW, 464 KB, Classic Chrome", "Winter in Kyoto", "Tick photos to work with several at once"] { assert!(all.iter().any(|one| one == name), "{name} is missing in {all:?}"); }
         let mut keys: Vec<i32> = with(|shell| things(shell)).unwrap().iter().map(|thing| thing.key).collect();
         keys.sort();
         assert!(keys.windows(2).all(|two| two[0] != two[1]), "everything has a number of its own");

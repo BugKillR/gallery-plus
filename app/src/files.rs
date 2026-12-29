@@ -4,7 +4,7 @@ use crate::app::{AfterEvent, App, Ask, AskFor, Bar, Focus, Scope, Tile, Timer, U
 use crate::data::Move;
 use crate::desk::Message;
 use crate::jobs::{self, JobResult};
-use crate::media::{self, Kind, is_folder, is_inside, is_same, join, name_of, parent};
+use crate::media::{self, Kind, is_folder, is_inside, is_same, join, key, name_of, parent};
 use crate::words::{count, number};
 use kit::system::why;
 use kit::edit::Edit;
@@ -251,6 +251,8 @@ impl App {
         let path = join(&self.folder, name);
         if media::exists(&path) { return Some("Something with this name is already there.".into()); }
         if let Err(error) = std::fs::create_dir(&path) { return Some(why(&error)); }
+        // Still empty, but it was made to be filled.
+        self.made.insert(key(&path));
         self.list((self.scope == Scope::Folder).then_some(path));
         let folder = self.folder.clone();
         self.reread_tree(vec![folder]);
