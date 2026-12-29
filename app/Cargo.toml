@@ -1,0 +1,15 @@
+[package]
+name = "gallery-plus"
+description = "Gallery+, a photo explorer for Windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "GalleryPlus"
+path = "src/main.rs"
+
+[dependencies]
+kit.workspace = true
+windows-core.workspace = true
+windows-numerics.workspace = true

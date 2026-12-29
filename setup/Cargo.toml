@@ -1,0 +1,29 @@
+[package]
+name = "gallery-plus-setup"
+description = "Puts Gallery+ on a PC, and takes it off again"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "setup"
+path = "src/lib.rs"
+
+# Without anything to install, the same program takes the app away.
+[[bin]]
+name = "Uninstall"
+path = "src/bin/uninstall.rs"
+test = false
+
+[[bin]]
+name = "GalleryPlusSetup"
+path = "src/bin/setup.rs"
+required-features = ["package"]
+test = false
+
+[features]
+# The files to install are in the folder that GALLERY_FILES names. build.ps1 takes care of that.
+package = []
+
+[dependencies]
+kit.workspace = true

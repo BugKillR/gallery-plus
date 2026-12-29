@@ -1,0 +1,476 @@
+//! The window itself: what Windows tells it goes to the app, and what the app wants done outside of it happens here.
+
+use crate::access;
+use crate::app::{Act, AfterEvent, App, Scope, Tile};
+use crate::data::Data;
+use crate::desk::Post;
+use crate::draw;
+use crate::files::{Effect, effect_of, unpack};
+use crate::input::{Button, Grab, Held};
+use crate::shell::Place;
+use crate::words::count;
+use kit::canvas::Graphics;
+use kit::system::{blend_title_bar, choose_folder, is_down, moves, open, say};
+use kit::ui::Role;
+use kit::windows::Win32::Foundation::*;
+use kit::windows::Win32::Graphics::Gdi::{GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, ScreenToClient, ValidateRect};
+use kit::windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL};
+use kit::windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use kit::windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use kit::windows::Win32::System::Ole::*;
+use kit::windows::Win32::System::Threading::{GetStartupInfoW, STARTF_USEPOSITION, STARTUPINFOW};
+use kit::windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT, MODIFIERKEYS_FLAGS};
+use kit::windows::Win32::UI::Accessibility::UiaRootObjectId;
+use kit::windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use kit::windows::Win32::UI::HiDpi::GetDpiForWindow;
+use kit::windows::Win32::UI::Input::Ime::*;
+use kit::windows::Win32::UI::Input::KeyboardAndMouse::*;
+use kit::windows::Win32::UI::Shell::{BHID_DataObject, CLSID_DragDropHelper, IDropTargetHelper, IShellItemArray, SHCreateShellItemArrayFromIDLists, SHDoDragDrop};
+use kit::windows::Win32::UI::WindowsAndMessaging::*;
+use kit::windows::core::{HSTRING, PCWSTR, Ref, Result, implement, w};
+use kit::Canvas;
+use std::cell::RefCell;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::time::{Duration, Instant};
+
+const NAME: PCWSTR = w!("GalleryPlus");
+const TIMER: usize = 1;
+
+pub struct Shell { pub app: App, pub canvas: Canvas, title: String, clicks: (u32, Instant, (f32, f32), Option<Button>), tracked: bool, broken: u32 }
+
+thread_local! { static SHELL: RefCell<Option<Shell>> = const { RefCell::new(None) }; }
+
+/// Works with the app. None while something else already does, which only happens when Windows calls back in the middle of it.
+pub fn with<R>(work: impl FnOnce(&mut Shell) -> R) -> Option<R> { SHELL.with(|shell| shell.try_borrow_mut().ok()?.as_mut().map(work)) }
+
+impl Shell {
+    /// Draws, and starts the graphics card again if it was taken away, for example by an update of its driver.
+    fn paint(&mut self) {
+        let done = draw::paint(&mut self.app, &mut self.canvas).and_then(|()| self.canvas.show());
+        let Err(error) = done else { self.broken = 0; return };
+        self.app.data.log(&format!("Drawing failed: {} {}", error.code(), error.message()));
+        self.broken += 1;
+        self.app.dirty = self.broken < 5;
+        let (window, scale) = (self.app.window, self.canvas.scale);
+        // What was on the old one is gone.
+        self.app.lose_pictures();
+        if let Ok(canvas) = Graphics::open().and_then(|graphics| Canvas::new(graphics, Some(window), client_size(window), scale)) { self.canvas = canvas; }
+    }
+
+    fn place(&self, lparam: LPARAM) -> (f32, f32) { (lparam.0 as i16 as f32 / self.canvas.scale, (lparam.0 >> 16) as i16 as f32 / self.canvas.scale) }
+
+    fn press(&mut self, button: Button, lparam: LPARAM) {
+        let (x, y) = self.place(lparam);
+        let (before, when, at, which) = self.clicks;
+        let (time, w) = unsafe { (Duration::from_millis(GetDoubleClickTime() as u64), GetSystemMetrics(SM_CXDOUBLECLK) as f32) };
+        let again = which == Some(button) && when.elapsed() < time && (x - at.0).abs() <= w && (y - at.1).abs() <= w;
+        let clicks = if again { before + 1 } else { 1 };
+        self.clicks = (clicks, Instant::now(), (x, y), Some(button));
+        if self.app.mouse_down(x, y, button, clicks, held(), Some(&self.canvas)) { unsafe { SetCapture(self.app.window); } }
+    }
+
+    /// The mouse pointer for what is below it.
+    fn cursor(&self) -> PCWSTR {
+        // Windows' own signs for scrolling by itself, which have no names.
+        const SCROLL: [u16; 3] = [32652, 32655, 32656];
+        if let Some(auto) = &self.app.auto { return PCWSTR(SCROLL[if auto.speed == 0.0 { 0 } else if auto.speed < 0.0 { 1 } else { 2 }] as usize as *const u16); }
+        if matches!(self.app.grab, Some(Grab::Stage)) { return if self.app.large.dragging { IDC_SIZEALL } else { IDC_ARROW }; }
+        match self.app.hot.as_ref().and_then(|act| self.app.zone(act)) { Some(zone) if zone.role == Role::Field => IDC_IBEAM, Some(zone) if zone.hand => IDC_HAND, _ => IDC_ARROW }
+    }
+
+    fn show_cursor(&self) { unsafe { if let Ok(cursor) = LoadCursorW(None, self.cursor()).or_else(|_| LoadCursorW(None, IDC_SIZENS)) { SetCursor(Some(cursor)); } } }
+}
+
+fn held() -> Held { Held { ctrl: is_down(VK_CONTROL), shift: is_down(VK_SHIFT), alt: is_down(VK_MENU) } }
+
+fn client_size(window: HWND) -> (u32, u32) {
+    let mut r = RECT::default();
+    unsafe { let _ = GetClientRect(window, &mut r); }
+    (r.right.max(1) as u32, r.bottom.max(1) as u32)
+}
+
+pub fn run(data: Data, folder: Option<String>) -> Result<()> {
+    let graphics = Graphics::start();
+    let post = Post::default();
+    let mut app = App::new(data, post.clone());
+    app.start(folder);
+    // SAFETY, for all of the window's code: plain calls with pointers to locals that outlive them, from the thread that owns the window.
+    unsafe {
+        OleInitialize(None)?;
+        let module: HINSTANCE = GetModuleHandleW(None)?.into();
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(on_message), hInstance: module, lpszClassName: NAME, hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hIcon: icon(module, SM_CXICON), hIconSm: icon(module, SM_CXSMICON), ..Default::default()
+        };
+        RegisterClassExW(&class);
+        let window = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, NAME, w!("Gallery+"), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, 0, 100, 100, None, None, Some(module), None)?;
+        blend_title_bar(window);
+        let scale = GetDpiForWindow(window) as f32 / 96.0;
+        // Whoever starts the app may say where it goes and how it is shown, as with any window. Otherwise it is in the middle of the main screen.
+        let mut wish = STARTUPINFOW::default();
+        GetStartupInfoW(&mut wish);
+        let start = if wish.dwFlags.contains(STARTF_USEPOSITION) { POINT { x: wish.dwX as i32, y: wish.dwY as i32 } } else { POINT::default() };
+        let mut about = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(MonitorFromPoint(start, MONITOR_DEFAULTTOPRIMARY), &mut about);
+        let work = about.rcWork;
+        let (all_w, all_h) = ((work.right - work.left) as f32, (work.bottom - work.top) as f32);
+        let (w, h) = ((1440.0 * scale).min(all_w * 0.95) as i32, (880.0 * scale).min(all_h * 0.95) as i32);
+        let _ = SetWindowPos(window, None, work.left + (all_w as i32 - w) / 2, work.top + (all_h as i32 - h) / 2, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+
+        app.window = window;
+        post.aim(window);
+        let graphics = graphics.join().unwrap_or_else(|_| Graphics::open())?;
+        let canvas = Canvas::new(graphics, Some(window), client_size(window), scale)?;
+        SHELL.with(|shell| *shell.borrow_mut() = Some(Shell { app, canvas, title: String::new(), clicks: (0, Instant::now(), (0.0, 0.0), None), tracked: false, broken: 0 }));
+
+        // Waits a moment for the folder, so that the window doesn't open empty.
+        while with(|shell| { shell.app.pump(); shell.app.tick(); shell.app.is_holding() }) == Some(true) { MsgWaitForMultipleObjects(None, false, 5, QS_ALLINPUT); }
+        let target: IDropTarget = Dropping { files: RefCell::default(), helper: CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).ok() }.into();
+        let _ = RegisterDragDrop(window, &target);
+        with(Shell::paint);
+        let _ = ShowWindow(window, SW_SHOWDEFAULT);
+        settle(window);
+
+        let mut message = MSG::default();
+        while GetMessageW(&mut message, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        SHELL.with(|shell| shell.borrow_mut().take());
+        OleUninitialize();
+    }
+    Ok(())
+}
+
+unsafe fn icon(module: HINSTANCE, size: SYSTEM_METRICS_INDEX) -> HICON {
+    unsafe {
+        let size = GetSystemMetrics(size);
+        LoadImageW(Some(module), PCWSTR(1 as *const u16), IMAGE_ICON, size, size, LR_DEFAULTCOLOR).map(|icon| HICON(icon.0)).unwrap_or_default()
+    }
+}
+
+/// After every message: what the app wants outside of itself, and when it has to be drawn or woken again.
+fn settle(window: HWND) {
+    let Some((after, next, title)) = with(|shell| {
+        let app = &mut shell.app;
+        let title = format!("{} - Gallery+", app.title());
+        let changed = shell.title != title;
+        if changed { shell.title.clone_from(&title); }
+        unsafe {
+            if app.dirty || app.moving { let _ = InvalidateRect(Some(window), None, false); }
+            if app.auto.is_none() && app.grab.is_none() && GetCapture() == window { let _ = ReleaseCapture(); }
+        }
+        (std::mem::take(&mut app.after), app.next_timer(), changed.then_some(title))
+    }) else { return };
+    unsafe {
+        if let Some(title) = title { let _ = SetWindowTextW(window, &HSTRING::from(title)); }
+        match next {
+            Some(at) => { SetTimer(Some(window), TIMER, (at.saturating_duration_since(Instant::now()).as_millis() as u32 + 1).max(1), None); }
+            None => { let _ = KillTimer(Some(window), TIMER); }
+        }
+    }
+    access::tell();
+    for event in after { outside(window, event); }
+}
+
+/// Things that take over for a while. The app isn't in use meanwhile, so that it goes on working behind them.
+fn outside(window: HWND, event: AfterEvent) {
+    match event {
+        AfterEvent::ChooseFolder => {
+            let start = with(|shell| shell.app.folder.clone());
+            if let Some(folder) = choose_folder(window, "Choose a folder with photos", start.as_deref()) { with(|shell| shell.app.open_folder(&folder, None)); }
+        }
+        AfterEvent::SendTo { shots, moving } => {
+            let start = with(|shell| shell.app.folder.clone());
+            let title = format!("Choose where to {} {}", if moving { "move" } else { "copy" }, count(shots.len(), "photo"));
+            if let Some(target) = choose_folder(window, &title, start.as_deref()) { with(|shell| shell.app.transfer(shots, &target, moving)); }
+        }
+        AfterEvent::Open(path) => if !open(&path) { with(|shell| shell.app.finish("Windows couldn't open it.".into(), false)); }
+        AfterEvent::Drag(paths) => {
+            if let Err(error) = drag(window, &paths) { with(|shell| shell.app.data.log(&format!("Dragging failed: {}", error.message()))); }
+            with(|shell| { shell.app.target = None; shell.app.dirty = true; });
+        }
+    }
+    settle(window);
+}
+
+/// What is carried while dragging, the way File Explorer does it.
+fn load(places: &[Place]) -> Result<IDataObject> {
+    let list: Vec<_> = places.iter().map(|place| place.0 as *const _).collect();
+    unsafe { let items: IShellItemArray = SHCreateShellItemArrayFromIDLists(&list)?; items.BindToHandler(None, &BHID_DataObject) }
+}
+
+/// Hands files over to whatever they are dropped on, here or in any other program.
+fn drag(window: HWND, paths: &[String]) -> Result<()> {
+    let places: Vec<Place> = paths.iter().filter_map(|path| Place::of(path)).collect();
+    if places.is_empty() { return Ok(()); }
+    unsafe {
+        let _ = ReleaseCapture();
+        let data = load(&places)?;
+        SHDoDragDrop(Some(window), &data, None, DROPEFFECT_COPY | DROPEFFECT_MOVE)?;
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // A mistake in the app is written down, and the window goes on.
+    match catch_unwind(AssertUnwindSafe(|| handle(window, message, wparam, lparam))) {
+        Ok(Some(result)) => result,
+        Ok(None) => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+        Err(_) => {
+            unsafe { let _ = ValidateRect(Some(window), None); }
+            let folder = with(|shell| shell.app.data.folder.clone()).unwrap_or_default();
+            say(Some(window), &format!("Something went wrong, and the details are in:\n{folder}\\log.txt"), "Gallery+");
+            LRESULT(0)
+        }
+    }
+}
+
+fn handle(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    let done = Some(LRESULT(0));
+    let mut result = done;
+    match message {
+        WM_APP => {
+            // Something else is using the app right now. What came in would otherwise be forgotten.
+            if with(|shell| shell.app.pump()).is_none() { unsafe { let _ = PostMessageW(Some(window), WM_APP, WPARAM(0), LPARAM(0)); } return done; }
+        }
+        WM_TIMER => { with(|shell| shell.app.tick()); }
+        WM_PAINT => {
+            unsafe { let _ = ValidateRect(Some(window), None); }
+            with(|shell| if shell.app.is_holding() { shell.app.dirty = false; } else { shell.paint(); });
+        }
+        WM_GETOBJECT if lparam.0 as i32 == UiaRootObjectId => return Some(kit::access::answer(window, wparam, lparam, &access::Screen)),
+        WM_ERASEBKGND => return Some(LRESULT(1)),
+        WM_SIZE => {
+            if wparam.0 as u32 == SIZE_MINIMIZED { return done; }
+            with(|shell| {
+                let size = ((lparam.0 & 0xFFFF) as u32, (lparam.0 >> 16 & 0xFFFF) as u32);
+                shell.app.close_menu();
+                shell.app.unzoom(false);
+                let scale = shell.canvas.scale;
+                if shell.canvas.resize(size, scale).is_err() { shell.app.dirty = true; }
+                // Right away, so that the window is never seen without its content.
+                shell.paint();
+            });
+        }
+        WM_DPICHANGED => {
+            with(|shell| { let scale = (wparam.0 & 0xFFFF) as f32 / 96.0; let _ = shell.canvas.resize(client_size(window), scale); shell.app.dirty = true; });
+            // SAFETY: Windows hands over the place it suggests.
+            let r = unsafe { *(lparam.0 as *const RECT) };
+            unsafe { let _ = SetWindowPos(window, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE); }
+        }
+        WM_GETMINMAXINFO => {
+            let scale = unsafe { GetDpiForWindow(window) } as f32 / 96.0;
+            // SAFETY: Windows hands over the place for the answer.
+            unsafe { (*(lparam.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: (860.0 * scale) as i32, y: (560.0 * scale) as i32 }; }
+            return done;
+        }
+
+        WM_MOUSEMOVE => {
+            with(|shell| {
+                let (x, y) = shell.place(lparam);
+                if !shell.tracked {
+                    let mut track = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: window, dwHoverTime: 0 };
+                    shell.tracked = unsafe { TrackMouseEvent(&mut track) }.is_ok();
+                }
+                shell.app.mouse_move(x, y, Some(&shell.canvas));
+                shell.show_cursor();
+            });
+        }
+        WM_MOUSELEAVE => { with(|shell| { shell.tracked = false; shell.app.mouse_leave(); }); }
+        WM_LBUTTONDOWN => { with(|shell| shell.press(Button::Left, lparam)); }
+        WM_RBUTTONDOWN => { with(|shell| shell.press(Button::Right, lparam)); }
+        WM_MBUTTONDOWN => { with(|shell| { shell.press(Button::Middle, lparam); shell.show_cursor(); }); }
+        WM_XBUTTONDOWN => { with(|shell| shell.press(if wparam.0 >> 16 & 0xFFFF == 1 { Button::Back } else { Button::Forward }, lparam)); result = Some(LRESULT(1)); }
+        WM_LBUTTONUP => { with(|shell| { let (x, y) = shell.place(lparam); shell.app.mouse_up(x, y, Button::Left); shell.show_cursor(); }); }
+        WM_MBUTTONUP => { with(|shell| { let (x, y) = shell.place(lparam); shell.app.mouse_up(x, y, Button::Middle); shell.show_cursor(); }); }
+        WM_CAPTURECHANGED => { with(|shell| if shell.app.grab.is_some() || shell.app.auto.is_some() { shell.app.mouse_lost(); }); }
+        WM_MOUSEWHEEL => { with(|shell| { let (x, y) = from_screen(window, lparam, shell.canvas.scale); shell.app.wheel(x, y, (wparam.0 >> 16) as i16 as f32 / 120.0, Held { ctrl: wparam.0 & MK_CONTROL.0 as usize != 0, ..held() }); }); }
+        WM_MOUSEHWHEEL => { with(|shell| if shell.app.large.open && shell.app.ask.is_none() { shell.app.tilt((wparam.0 >> 16) as i16 as f32); }); }
+        WM_SETCURSOR => {
+            if lparam.0 & 0xFFFF != HTCLIENT as isize || with(|shell| shell.show_cursor()).is_none() { return None; }
+            return Some(LRESULT(1));
+        }
+
+        WM_KEYDOWN | WM_SYSKEYDOWN => { if with(|shell| shell.app.key(VIRTUAL_KEY(wparam.0 as u16), held())) != Some(true) { result = None; } }
+        WM_CHAR => { with(|shell| shell.app.letter(wparam.0 as u16)); }
+        // Alt alone would otherwise open the window's menu, and the next key would be lost in it.
+        WM_SYSCOMMAND if wparam.0 as u32 & 0xFFF0 == SC_KEYMENU && lparam.0 == 0 => return done,
+        WM_IME_STARTCOMPOSITION => {
+            with(|shell| if let Some((x, y)) = shell.app.caret() { unsafe {
+                let at = POINT { x: (x * shell.canvas.scale) as i32, y: (y * shell.canvas.scale) as i32 };
+                let context = ImmGetContext(window);
+                let _ = ImmSetCompositionWindow(context, &COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: at, rcArea: RECT::default() });
+                let _ = ImmReleaseContext(window, context);
+            } });
+            return None;
+        }
+
+        // A card or memory stick came or went.
+        WM_DEVICECHANGE => { with(|shell| shell.app.read_roots()); result = None; }
+        WM_SETTINGCHANGE => { with(|shell| shell.app.lively = moves()); result = None; }
+        WM_KILLFOCUS => { with(|shell| { shell.app.close_menu(); shell.app.stop_auto(); }); }
+        WM_CLOSE => { if with(|shell| shell.app.close()) == Some(true) { unsafe { let _ = DestroyWindow(window); } return done; } }
+        WM_DESTROY => { unsafe { let _ = RevokeDragDrop(window); kit::access::close(window); PostQuitMessage(0); } return done; }
+        _ => return None,
+    }
+    settle(window);
+    result
+}
+
+fn from_screen(window: HWND, lparam: LPARAM, scale: f32) -> (f32, f32) {
+    let mut at = POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 };
+    unsafe { let _ = ScreenToClient(window, &mut at); }
+    (at.x as f32 / scale, at.y as f32 / scale)
+}
+
+// ---- Dropping ----
+
+#[implement(IDropTarget)]
+struct Dropping { files: RefCell<Vec<String>>, helper: Option<IDropTargetHelper> }
+
+/// The files that something being dragged stands for.
+fn files_in(data: &IDataObject) -> Vec<String> {
+    let kind = FORMATETC { cfFormat: CF_HDROP.0, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+    unsafe {
+        let Ok(mut given) = data.GetData(&kind) else { return Vec::new() };
+        let memory = given.u.hGlobal;
+        let start = GlobalLock(memory) as *const u8;
+        let files = if start.is_null() { Vec::new() } else { unpack(std::slice::from_raw_parts(start, GlobalSize(memory))) };
+        let _ = GlobalUnlock(memory);
+        ReleaseStgMedium(&mut given);
+        files
+    }
+}
+
+/// What would happen here: the folder that takes the files, and how. Marks it, too.
+pub fn drop_at(app: &mut App, x: f32, y: f32, files: &[String], ctrl: bool, shift: bool, may_move: bool) -> (Effect, String) {
+    let act = app.hit(x, y).map(|zone| zone.act.clone()).filter(|_| app.job.is_none() && app.ask.is_none() && app.menu.is_none());
+    let folder = act.as_ref().and_then(|act| app.folder_of(act));
+    let onto_sheet = matches!(act, Some(Act::Sheet | Act::Tile(Tile::Photo(_)) | Act::Tick(_) | Act::Love(_))) && app.scope != Scope::Favorites;
+    let (effect, target) = match (folder, onto_sheet) {
+        (Some(folder), _) => (effect_of(files, &folder, ctrl, shift, may_move), folder),
+        (None, true) => (effect_of(files, &app.folder, ctrl, shift, may_move), app.folder.clone()),
+        _ => (Effect::None, String::new()),
+    };
+    let mark = act.filter(|_| effect != Effect::None && !onto_sheet).map(|act| if let Act::Expand(id) = act { Act::Node(id) } else { act });
+    if app.target != mark { app.target = mark; app.dirty = true; }
+    (effect, target)
+}
+
+impl Dropping_Impl {
+    fn over(&self, keys: MODIFIERKEYS_FLAGS, at: &POINTL, effect: *mut DROPEFFECT) -> (Effect, String) {
+        // SAFETY: Windows hands over the place for the answer.
+        let may = unsafe { *effect };
+        let found = with(|shell| {
+            let mut point = POINT { x: at.x, y: at.y };
+            unsafe { let _ = ScreenToClient(shell.app.window, &mut point); }
+            let scale = shell.canvas.scale;
+            drop_at(&mut shell.app, point.x as f32 / scale, point.y as f32 / scale, &self.files.borrow(), keys.0 & MK_CONTROL.0 != 0, keys.0 & MK_SHIFT.0 != 0, may.contains(DROPEFFECT_MOVE))
+        }).unwrap_or((Effect::None, String::new()));
+        unsafe { *effect = match found.0 { Effect::None => DROPEFFECT_NONE, Effect::Copy => DROPEFFECT_COPY, Effect::Move => DROPEFFECT_MOVE }; }
+        if let Some(window) = with(|shell| shell.app.window) { settle(window); }
+        found
+    }
+}
+
+fn plain(at: &POINTL) -> POINT { POINT { x: at.x, y: at.y } }
+
+#[allow(non_snake_case)]
+impl IDropTarget_Impl for Dropping_Impl {
+    fn DragEnter(&self, data: Ref<IDataObject>, keys: MODIFIERKEYS_FLAGS, at: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
+        *self.files.borrow_mut() = data.as_ref().map(files_in).unwrap_or_default();
+        self.over(keys, at, effect);
+        if let (Some(helper), Some(data), Some(window)) = (&self.helper, data.as_ref(), with(|shell| shell.app.window)) { unsafe { let _ = helper.DragEnter(window, data, &plain(at), *effect); } }
+        Ok(())
+    }
+
+    fn DragOver(&self, keys: MODIFIERKEYS_FLAGS, at: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
+        self.over(keys, at, effect);
+        if let Some(helper) = &self.helper { unsafe { let _ = helper.DragOver(&plain(at), *effect); } }
+        Ok(())
+    }
+
+    fn DragLeave(&self) -> Result<()> {
+        if let Some(helper) = &self.helper { unsafe { let _ = helper.DragLeave(); } }
+        self.files.borrow_mut().clear();
+        if let Some(window) = with(|shell| { shell.app.target = None; shell.app.dirty = true; shell.app.window }) { settle(window); }
+        Ok(())
+    }
+
+    fn Drop(&self, data: Ref<IDataObject>, keys: MODIFIERKEYS_FLAGS, at: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
+        let (what, target) = self.over(keys, at, effect);
+        unsafe {
+            if let (Some(helper), Some(data)) = (&self.helper, data.as_ref()) { let _ = helper.Drop(data, &plain(at), *effect); }
+            // Answering "moved" would tell the other program to delete its files, while this one is still busy moving them.
+            if what == Effect::Move { *effect = DROPEFFECT_NONE; }
+        }
+        let files = std::mem::take(&mut *self.files.borrow_mut());
+        if let Some(window) = with(|shell| { shell.app.take_drop(files, &target, what); shell.app.window }) { settle(window); }
+        Ok(())
+    }
+}
+
+/// Puts the app into a window that is never shown, so that the checks can use it the way Windows does.
+#[cfg(test)]
+pub fn stand_in(bench: crate::checks::Bench) -> HWND {
+    let window = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("Checks"), WINDOW_STYLE(0), 0, 0, 1440, 850, Some(HWND_MESSAGE), None, None, None).unwrap() };
+    let crate::checks::Bench { mut app, canvas } = bench;
+    app.window = window;
+    SHELL.with(|shell| *shell.borrow_mut() = Some(Shell { app, canvas, title: String::new(), clicks: (0, Instant::now(), (0.0, 0.0), None), tracked: false, broken: 0 }));
+    window
+}
+
+/// Takes it out again.
+#[cfg(test)]
+pub fn stand_out() -> crate::checks::Bench {
+    let Shell { mut app, canvas, .. } = SHELL.with(|shell| shell.borrow_mut().take()).unwrap();
+    app.window = HWND::default();
+    crate::checks::Bench { app, canvas }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checks::Bench;
+    use crate::media::{exists, join};
+    use crate::samples;
+
+    #[test]
+    fn files_are_dropped_as_windows_does_it() {
+        let work = samples::scratch("dropping");
+        let home = samples::trip(&work);
+        unsafe { let _ = OleInitialize(None); }
+        let bench = Bench::open(&work, &home, (1440, 850), 1.0);
+        let folder = bench.app.folders.iter().position(|folder| folder.entry.name == "Empty").unwrap();
+        let (x, y) = bench.place(&Act::Tile(Tile::Folder(folder))).center();
+        let photo = bench.photo("DSCF2146");
+        let files = bench.app.load_of(photo);
+        let window = stand_in(bench);
+        let places: Vec<Place> = files.iter().map(|file| Place::of(file).unwrap()).collect();
+        let data = load(&places).unwrap();
+        assert_eq!(files_in(&data), files, "what is dragged out can be read by whoever gets it");
+
+        let target: IDropTarget = Dropping { files: RefCell::default(), helper: None }.into();
+        let mut origin = POINT { x: 0, y: 0 };
+        unsafe { let _ = kit::windows::Win32::Graphics::Gdi::ClientToScreen(window, &mut origin); }
+        let at = POINTL { x: origin.x + x as i32, y: origin.y + y as i32 };
+        let both = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+        let mut effect = both;
+        unsafe {
+            target.DragEnter(&data, MODIFIERKEYS_FLAGS(0), at, &mut effect).unwrap();
+            assert_eq!(effect, DROPEFFECT_MOVE, "on the same drive, files are moved");
+            effect = both;
+            target.DragOver(MK_CONTROL, at, &mut effect).unwrap();
+            assert_eq!(effect, DROPEFFECT_COPY, "or copied with Ctrl");
+            effect = both;
+            target.Drop(&data, MODIFIERKEYS_FLAGS(0), at, &mut effect).unwrap();
+        }
+        assert_eq!(effect, DROPEFFECT_NONE, "the other program must not delete the files, as they are moved here");
+        let mut bench = stand_out();
+        bench.settle();
+        assert!(exists(&join(&home, "Empty\\DSCF2146.JPG")) && exists(&join(&home, "Empty\\DSCF2146.RAF")) && !exists(&files[0]));
+        assert_eq!(bench.app.target, None);
+        unsafe { let _ = DestroyWindow(window); }
+    }
+}

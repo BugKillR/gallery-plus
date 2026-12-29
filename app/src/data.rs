@@ -1,0 +1,169 @@
+//! Choices and pinned folders, kept in small files on this PC.
+
+use crate::marks::Marks;
+use crate::media::{is_inside, is_same, join};
+use crate::time;
+use kit::json::Json;
+use kit::windows::Win32::UI::Shell::FOLDERID_LocalAppData;
+use std::io::{self, Write};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Sort { Newest, Oldest, Name, Size }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TileSize { Small, Medium, Large }
+
+impl Sort {
+    pub const ALL: [Sort; 4] = [Sort::Newest, Sort::Oldest, Sort::Name, Sort::Size];
+    pub fn name(self) -> &'static str { match self { Sort::Newest => "Newest", Sort::Oldest => "Oldest", Sort::Name => "Name", Sort::Size => "Size" } }
+}
+
+impl TileSize {
+    pub const ALL: [TileSize; 3] = [TileSize::Small, TileSize::Medium, TileSize::Large];
+    pub fn name(self) -> &'static str { match self { TileSize::Small => "Small", TileSize::Medium => "Medium", TileSize::Large => "Large" } }
+    /// How wide pictures are. Their height is two thirds of that, the shape of most photos.
+    pub fn width(self) -> f32 { match self { TileSize::Small => 132.0, TileSize::Medium => 186.0, TileSize::Large => 288.0 } }
+}
+
+/// A file or folder that got another path: from where, and to where.
+pub type Move = (String, String);
+
+/// The path something inside of what moved has now. None if it wasn't touched.
+pub fn followed(path: &str, (from, to): &Move) -> Option<String> {
+    if is_same(path, from) { Some(to.clone()) }
+    else if is_inside(path, from) { Some(format!("{}{}", to.trim_end_matches('\\'), &path[from.trim_end_matches('\\').len()..])) }
+    else { None }
+}
+
+/// The old file stays whole until the new one is completely written.
+pub fn save(path: &str, value: &Json) -> io::Result<()> {
+    let fresh = format!("{path}.new");
+    std::fs::write(&fresh, value.write())?;
+    std::fs::rename(fresh, path)
+}
+
+pub struct Data {
+    pub folder: String, pub last_folder: Option<String>, pub sort: Sort, pub tile: TileSize, pub pins: Vec<String>, pub favorites: Arc<Marks>, pub turns: Arc<Marks>,
+    /// How loud videos are, from 0 to 1.
+    pub volume: f32, pub muted: bool,
+}
+
+impl Data {
+    pub fn open(folder: Option<String>) -> io::Result<Data> {
+        let folder = match folder {
+            Some(folder) => folder,
+            None => join(&kit::system::known_folder(&FOLDERID_LocalAppData).ok_or(io::ErrorKind::NotFound)?.to_string_lossy(), "GalleryPlus"),
+        };
+        std::fs::create_dir_all(&folder)?;
+        let settings = load(&join(&folder, "settings.json")).unwrap_or(Json::Null);
+        let named = |name: &str| settings.get(name).text().unwrap_or("").to_owned();
+        Ok(Data {
+            last_folder: settings.get("LastFolder").text().map(str::to_owned),
+            sort: Sort::ALL.into_iter().find(|sort| sort.name() == named("Sort")).unwrap_or(Sort::Newest),
+            tile: TileSize::ALL.into_iter().find(|size| size.name() == named("TileSize")).unwrap_or(TileSize::Medium),
+            pins: pins(&folder).unwrap_or_default(),
+            favorites: Arc::new(Marks::open(join(&folder, "favorites.json"))),
+            turns: Arc::new(Marks::open(join(&folder, "turns.json"))),
+            volume: (settings.get("Volume").whole().unwrap_or(100) as f32 / 100.0).clamp(0.0, 1.0),
+            muted: matches!(settings.get("Muted"), Json::Bool(true)),
+            folder,
+        })
+    }
+
+    pub fn save_settings(&self) {
+        let value = Json::Object(vec![
+            ("LastFolder".into(), self.last_folder.clone().map_or(Json::Null, Json::Text)),
+            ("Sort".into(), Json::Text(self.sort.name().into())),
+            ("TileSize".into(), Json::Text(self.tile.name().into())),
+            ("Volume".into(), Json::Whole((self.volume * 100.0).round() as i64)),
+            ("Muted".into(), Json::Bool(self.muted)),
+        ]);
+        if let Err(error) = save(&join(&self.folder, "settings.json"), &value) { self.log(&format!("Saving the settings failed: {error}")); }
+    }
+
+    pub fn is_pinned(&self, folder: &str) -> bool { self.pins.iter().any(|pin| is_same(pin, folder)) }
+
+    pub fn pin(&mut self, folder: &str, pinned: bool) {
+        self.change_pins(|pins| {
+            pins.retain(|pin| !is_same(pin, folder));
+            if pinned { pins.push(folder.to_owned()); }
+        });
+    }
+
+    /// Hearts, turns and pins go along when files or folders get another path.
+    pub fn moved(&mut self, moves: &[Move]) {
+        self.report(self.favorites.moved(moves));
+        self.report(self.turns.moved(moves));
+        if !self.pins.iter().any(|pin| moves.iter().any(|one| followed(pin, one).is_some())) { return; }
+        self.change_pins(|pins| for one in moves { for pin in pins.iter_mut() { if let Some(now) = followed(pin, one) { *pin = now; } } });
+    }
+
+    pub fn removed(&mut self, paths: &[String]) {
+        self.report(self.favorites.removed(paths));
+        self.report(self.turns.removed(paths));
+        let gone = |pin: &String| paths.iter().any(|path| is_same(pin, path) || is_inside(pin, path));
+        if self.pins.iter().any(gone) { self.change_pins(|pins| pins.retain(|pin| !gone(pin))); }
+    }
+
+    fn change_pins(&mut self, change: impl FnOnce(&mut Vec<String>)) {
+        // Another window may have changed them in the meantime.
+        let mut now = pins(&self.folder).unwrap_or_else(|| self.pins.clone());
+        change(&mut now);
+        let value = Json::List(now.iter().cloned().map(Json::Text).collect());
+        self.pins = now;
+        if let Err(error) = save(&join(&self.folder, "pins.json"), &value) { self.log(&format!("Saving the pinned folders failed: {error}")); }
+    }
+
+    fn report(&self, result: io::Result<()>) { if let Err(error) = result { self.log(&format!("Saving the favorites failed: {error}")); } }
+
+    pub fn log(&self, message: &str) { log(&self.folder, message); }
+}
+
+/// Logging must not stop the app, so nothing is said if it doesn't work.
+pub fn log(folder: &str, message: &str) {
+    let at = time::local(time::now());
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(join(folder, "log.txt")) {
+        let _ = writeln!(file, "{:04}-{:02}-{:02} {:02}:{:02}:{:02} {message}\r", at.year, at.month, at.day, at.hour, at.minute, at.second);
+    }
+}
+
+pub fn load(path: &str) -> Option<Json> { Json::read(&std::fs::read_to_string(path).ok()?) }
+
+/// None if there is a file that can't be read.
+fn pins(folder: &str) -> Option<Vec<String>> {
+    let path = join(folder, "pins.json");
+    if !crate::media::exists(&path) { return Some(Vec::new()); }
+    Some(load(&path)?.list()?.iter().filter_map(|pin| pin.text().map(str::to_owned)).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::samples::scratch;
+
+    #[test]
+    fn two_windows_and_folders_that_move() {
+        let work = scratch("kept");
+        let open = || Data::open(Some(work.clone())).unwrap();
+        let (mut one, mut other) = (open(), open());
+        one.pin(r"C:\Photos\Trips", true);
+        other.pin(r"D:\", true);
+        one.pin(r"C:\Photos\Family", true);
+        assert_eq!(one.pins.join("|"), r"C:\Photos\Trips|D:\|C:\Photos\Family", "pins of another window aren't lost");
+        one.moved(&[(r"C:\Photos".into(), r"C:\Pictures".into())]);
+        assert_eq!(one.pins.join("|"), r"C:\Pictures\Trips|D:\|C:\Pictures\Family", "pins go along with a folder above them");
+        one.removed(&[r"C:\Pictures\Family".into()]);
+        one.pin("d:", false);
+        assert_eq!(open().pins.join("|"), r"C:\Pictures\Trips", "a deleted folder isn't pinned any more");
+        (one.sort, one.tile, one.last_folder) = (Sort::Size, TileSize::Large, Some("C:\\ışık".into()));
+        (one.volume, one.muted) = (0.35, true);
+        one.save_settings();
+        let after = open();
+        assert_eq!((after.sort, after.tile, after.last_folder.as_deref()), (Sort::Size, TileSize::Large, Some("C:\\ışık")));
+        assert_eq!((after.volume, after.muted), (0.35, true));
+        // As the first version wrote them.
+        std::fs::write(join(&work, "settings.json"), "{\r\n  \"LastFolder\": \"C:\\\\Users\",\r\n  \"Sort\": \"Oldest\",\r\n  \"TileSize\": \"Small\"\r\n}").unwrap();
+        assert_eq!((open().sort, open().tile, open().volume, open().muted), (Sort::Oldest, TileSize::Small, 1.0, false));
+    }
+}

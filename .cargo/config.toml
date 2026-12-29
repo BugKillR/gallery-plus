@@ -1,0 +1,3 @@
+# Everything the program needs goes into its one file, so it runs on a PC with nothing installed.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

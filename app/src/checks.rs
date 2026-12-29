@@ -1,0 +1,636 @@
+//! Uses the whole app as somebody in front of it would, only that it draws into memory.
+
+use crate::app::{Act, App, Bar, Focus, Pane, Scope, Show, Tile};
+use crate::files::Effect;
+use crate::data::{Data, Sort, TileSize};
+use crate::desk::Post;
+use crate::draw;
+use crate::input::{Button, Held};
+use crate::media::join;
+use crate::samples;
+use kit::canvas::Graphics;
+use kit::windows::Win32::UI::Input::KeyboardAndMouse::*;
+use kit::windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW};
+use kit::{Canvas, Rect};
+use std::time::{Duration, Instant};
+
+pub struct Bench { pub app: App, pub canvas: Canvas }
+
+impl Bench {
+    /// The app with data of its own, looking at a folder.
+    pub fn open(work: &str, folder: &str, (w, h): (u32, u32), scale: f32) -> Bench {
+        kit::system::start_com();
+        let canvas = Canvas::new(Graphics::open().unwrap(), None, ((w as f32 * scale) as u32, (h as f32 * scale) as u32), scale).unwrap();
+        let mut data = Data::open(Some(join(work, "data"))).unwrap();
+        // Nobody wants to hear the checks.
+        data.muted = true;
+        let mut app = App::new(data, Post::default());
+        app.recycle = std::sync::Arc::new(|paths, _| { for path in paths { let _ = if crate::media::is_folder(path) { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) }; } paths.to_vec() });
+        app.start(Some(folder.to_owned()));
+        let mut bench = Bench { app, canvas };
+        bench.settle();
+        bench
+    }
+
+    pub fn step(&mut self) {
+        // Windows' video player tells some of its news only to a thread that listens to messages, as that of a window does.
+        let mut message = MSG::default();
+        unsafe { while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&message); } }
+        self.app.pump();
+        self.app.tick();
+        if (self.app.dirty || self.app.moving) && !self.app.is_holding() { draw::paint(&mut self.app, &mut self.canvas).unwrap(); }
+    }
+
+    /// Goes on until nothing happens any more.
+    pub fn settle(&mut self) {
+        let (start, mut quiet) = (Instant::now(), 0);
+        while quiet < 4 {
+            self.step();
+            let playing = self.app.large.is_playing();
+            let busy = !playing && (self.app.dirty || self.app.moving) || !self.app.listed && self.app.trouble.is_none() || self.app.job.is_some() || !self.app.desk.is_quiet()
+                || [crate::app::Timer::Search, crate::app::Timer::Preload, crate::app::Timer::Sharpen, crate::app::Timer::Hold].iter().any(|&timer| self.app.is_set(timer));
+            quiet = if busy { 0 } else { quiet + 1 };
+            assert!(start.elapsed() < Duration::from_secs(20), "the app doesn't come to rest");
+            std::thread::sleep(Duration::from_millis(if busy { 1 } else { 5 }));
+        }
+    }
+
+    pub fn wait(&mut self, what: &str, done: impl Fn(&App) -> bool) {
+        let start = Instant::now();
+        while !done(&self.app) { self.step(); std::thread::sleep(Duration::from_millis(2)); assert!(start.elapsed() < Duration::from_secs(10), "waited in vain: {what}"); }
+    }
+
+    pub fn place(&self, act: &Act) -> Rect { self.app.zone(act).unwrap_or_else(|| panic!("{act:?} isn't on screen")).rect }
+
+    pub fn point(&mut self, act: &Act) -> (f32, f32) {
+        let (x, y) = self.place(act).center();
+        self.app.mouse_move(x, y, Some(&self.canvas));
+        (x, y)
+    }
+
+    pub fn click_with(&mut self, act: &Act, button: Button, clicks: u32, held: Held) {
+        let (x, y) = self.point(act);
+        for click in 1..=clicks {
+            self.app.mouse_down(x, y, button, click, held, Some(&self.canvas));
+            self.app.mouse_up(x, y, button);
+        }
+        self.settle();
+    }
+
+    pub fn click(&mut self, act: &Act) { self.click_with(act, Button::Left, 1, Held::default()); }
+
+    pub fn key(&mut self, key: VIRTUAL_KEY, held: Held) -> bool { let used = self.app.key(key, held); self.settle(); used }
+    pub fn tap(&mut self, key: VIRTUAL_KEY) -> bool { self.key(key, Held::default()) }
+    pub fn write(&mut self, text: &str) { for unit in text.encode_utf16() { self.app.letter(unit); } self.settle(); }
+
+    /// What the window looks like now, where the checks were asked to keep that.
+    pub fn shot(&mut self, name: &str) {
+        let Some(folder) = std::env::var("GALLERY_SHOTS").ok() else { return };
+        self.app.dirty = true;
+        self.step();
+        let _ = std::fs::create_dir_all(&folder);
+        std::fs::write(join(&folder, &format!("{name}.png")), self.canvas.copy().unwrap().png().unwrap()).unwrap();
+    }
+
+    pub fn names(&self) -> Vec<String> { self.app.visible().map(|i| self.app.photos[i].name().to_owned()).collect() }
+    pub fn photo(&self, name: &str) -> usize { self.app.photos.iter().position(|photo| photo.name() == name).unwrap_or_else(|| panic!("no photo {name}")) }
+}
+
+pub const CTRL: Held = Held { ctrl: true, shift: false, alt: false };
+pub const SHIFT: Held = Held { ctrl: false, shift: true, alt: false };
+
+fn all_drawn(app: &App) -> bool { app.zones.iter().all(|zone| match zone.act { Act::Tile(Tile::Photo(i)) => app.photos[i].small.picture.is_some(), Act::Tile(Tile::Folder(i)) => app.folders[i].minis.iter().all(|mini| mini.small.picture.is_some()), _ => true }) }
+
+#[test]
+fn a_folder_is_shown() {
+    let work = samples::scratch("sheet");
+    let home = samples::trip(&work);
+    let mut b = Bench::open(&work, &home, (1440, 850), 1.25);
+
+    // What is there
+    assert_eq!(b.names().len(), 14, "photos of the folder, RAW files with their JPEG");
+    assert_eq!(b.app.folders.iter().map(|folder| folder.entry.name.as_str()).collect::<Vec<_>>(), ["Empty", "Old town", "Prints", "Snow", "Temples"]);
+    assert!(all_drawn(&b.app) && b.app.photos[b.photo("DSCF2146")].small.picture.is_some(), "what is in sight has its pictures");
+    assert!(b.app.photos[b.photo("DSCF2133")].film().is_some(), "every photo's film simulation is known in the end, so that it can be found");
+    let minis = |b: &Bench, i: usize| b.app.folders[i].minis.len();
+    assert_eq!((minis(&b, 4), minis(&b, 3), minis(&b, 0)), (4, 2, 0), "a folder shows four of its pictures, or what is in the folders inside");
+    assert_eq!(b.app.folders[0].contents().as_deref(), Some("No photos"));
+    assert!(b.app.detail.starts_with("14 photos, 5 folders, "), "{}", b.app.detail);
+
+    // Hearts
+    for name in ["DSCF2146", "DSCF2144", "DSCF2139"] { let photo = b.photo(name); b.app.set_favorite(&[photo], true); }
+    b.settle();
+    assert!(b.app.hearts == 3 && b.app.detail.ends_with("3 favorites"), "{} {}", b.app.hearts, b.app.detail);
+    b.click(&Act::Tile(Tile::Folder(4)));
+    b.click_with(&Act::Tile(Tile::Folder(4)), Button::Left, 2, Held::default());
+    assert_eq!((b.app.title(), b.names().len()), ("Temples".into(), 6), "a double click opens a folder");
+    for i in [3, 4] { b.app.set_favorite(&[i], true); }
+    b.click(&Act::Up);
+    assert_eq!(b.app.current, Some(Tile::Folder(4)), "going up chooses the folder one came from");
+    assert_eq!(b.app.folders[4].hearts, 2, "a folder counts the favorites in it");
+    assert_eq!(b.app.folders[4].minis.iter().map(|mini| mini.favorite).collect::<Vec<_>>(), [true, true, false, false], "the small pictures on a folder show favorites first, with a heart");
+    assert!(["DSCF2146", "DSCF2144"].iter().all(|name| b.app.photos[b.photo(name)].favorite) && !b.app.photos[b.photo("DSCF2145")].favorite, "hearts are still there after coming back");
+    b.click(&Act::Back);
+    assert_eq!(b.app.title(), "Temples");
+    b.click(&Act::Forward);
+    assert_eq!(b.app.title(), "Winter in Kyoto");
+
+    // Pinned folders
+    let rows = |b: &Bench| b.app.tree.nodes.iter().map(|node| (node.name.clone(), node.pinned, b.app.tree.current == Some(node.id))).collect::<Vec<_>>();
+    let pinned = |b: &Bench| rows(b).into_iter().filter(|row| row.1).map(|row| row.0).collect::<Vec<_>>().join("|");
+    let current = |b: &Bench| rows(b).iter().filter(|row| row.2).count();
+    let places = |b: &Bench| b.app.tree.nodes.iter().filter(|node| node.depth == 0).count();
+    b.wait("the folder in the side bar", |app| app.tree.nodes.iter().any(|node| app.tree.current == Some(node.id) && node.name == "Winter in Kyoto" && node.hearts == 5));
+    let (before, of_windows) = (rows(&b).len(), places(&b));
+    b.app.toggle_pin(&join(&home, "Temples"));
+    b.wait("the pin", |app| app.tree.nodes[0].name == "Temples");
+    assert!(b.app.tree.nodes[0].hearts == 2 && b.app.tree.current != Some(b.app.tree.nodes[0].id) && rows(&b).len() == before + 1, "a pinned folder stands on top with its hearts, and what was expanded stays so");
+    assert_eq!(current(&b), 1, "pinning another folder leaves the open one marked");
+    b.app.toggle_pin(&home);
+    b.wait("the second pin", |app| app.tree.nodes[1].pinned);
+    b.settle();
+    assert_eq!((pinned(&b).as_str(), current(&b), b.app.tree.current == Some(b.app.tree.nodes[1].id)), ("Temples|Winter in Kyoto", 1, true), "only one row is marked, although the folder is there twice");
+    assert!(!b.app.crumbs().is_empty(), "the way to a pinned folder is still shown");
+    let row = |b: &Bench, i: usize| Act::Node(b.app.tree.nodes[i].id);
+    let pin = |b: &mut Bench, i: usize| { b.app.scrolls[Pane::Tree as usize].jump(0.0); b.app.dirty = true; b.settle(); let act = row(b, i); b.click_with(&act, Button::Right, 1, Held::default()); let menu = b.app.menu.as_ref().unwrap(); let at = menu.items.iter().position(|item| item.label.contains("pin to") || item.label.contains("pin from") || item.label.starts_with("Pin")).unwrap(); (menu.items[at].label.clone(), Act::Menu(at)) };
+    let (label, choose) = pin(&mut b, 1);
+    assert_eq!(label, "Unpin from side bar");
+    b.shot("menu");
+    b.click(&choose);
+    assert_eq!(pinned(&b), "Temples");
+    let (label, choose) = pin(&mut b, 1);
+    let first = b.app.tree.nodes[1].name.clone();
+    assert_eq!(label, "Pin to side bar");
+    b.click(&choose);
+    b.settle();
+    assert_eq!((pinned(&b), places(&b)), (format!("Temples|{first}"), of_windows + 1), "one of Windows' own places moves up instead of being there twice");
+    let path = b.app.tree.nodes[1].path.clone();
+    b.app.toggle_pin(&path);
+    b.settle();
+    b.app.toggle_pin(&home);
+    b.settle();
+    assert_eq!((pinned(&b).as_str(), places(&b)), ("Temples|Winter in Kyoto", of_windows + 2), "Windows' own places are all still there");
+
+    // Choosing
+    let [first, second, third, fourth] = ["DSCF2146", "DSCF2145", "DSCF2144", "DSCF2143"].map(|name| b.photo(name));
+    b.click(&Act::Tick(second));
+    b.click(&Act::Tick(fourth));
+    b.app.choose(Tile::Photo(first), true);
+    b.settle();
+    b.shot("1-folder");
+    let chosen = |b: &Bench| b.app.photos.iter().filter(|photo| photo.selected).count();
+    assert_eq!(chosen(&b), 2);
+    b.click(&Act::Favorite);
+    assert!(b.app.photos[second].favorite && b.app.photos[fourth].favorite, "the main button makes all chosen photos favorites");
+    b.click(&Act::Favorite);
+    assert!(!b.app.photos[second].favorite && !b.app.photos[fourth].favorite, "and then takes them away");
+    b.click(&Act::Clear);
+    assert_eq!(chosen(&b), 0);
+    b.click_with(&Act::Tile(Tile::Photo(second)), Button::Left, 1, CTRL);
+    b.click_with(&Act::Tile(Tile::Photo(fourth)), Button::Left, 1, SHIFT);
+    assert!([second, third, fourth].iter().all(|&i| b.app.photos[i].selected) && chosen(&b) == 3, "Shift chooses everything in between");
+    b.tap(VK_ESCAPE);
+    assert_eq!(chosen(&b), 0);
+    b.key(VK_A, CTRL);
+    assert_eq!(chosen(&b), 14);
+    b.click(&Act::Clear);
+
+    // The keyboard
+    b.app.focus = Focus::Sheet;
+    b.app.choose(Tile::Photo(second), true);
+    b.tap(VK_F);
+    assert!(b.app.photos[second].favorite, "F adds a heart");
+    b.tap(VK_F);
+    assert!(!b.app.photos[second].favorite, "and takes it away");
+    b.tap(VK_LEFT);
+    assert_eq!(b.app.current, Some(Tile::Photo(first)));
+    b.tap(VK_LEFT);
+    assert_eq!(b.app.current, Some(Tile::Folder(4)), "from the first photo on to the folders");
+    b.tap(VK_DOWN);
+    assert!(b.app.chosen().is_some(), "and down to the photos again");
+    b.tap(VK_END);
+    assert_eq!(b.app.current_path().map(|path| path.ends_with("DSCF2133.JPG")), Some(true));
+    let sheet = Pane::Sheet as usize;
+    assert_eq!(b.app.scrolls[sheet].at, b.app.scrolls[sheet].most(), "the last photo is scrolled into view");
+    b.tap(VK_HOME);
+    assert_eq!((b.app.current, b.app.scrolls[sheet].at), (Some(Tile::Folder(0)), 0.0));
+    let (x, y) = b.place(&Act::Sheet).center();
+    b.app.wheel(x, y, -2.0, Held::default());
+    b.settle();
+    assert!(b.app.scrolls[sheet].at > 100.0, "the wheel scrolls");
+    b.app.focus = Focus::Sheet;
+    let seen: Vec<Act> = (0..12).map(|_| { b.tap(VK_TAB); match &b.app.focus { Focus::Zone(act) => act.clone(), Focus::Search => Act::Search, _ => Act::Sheet } }).collect();
+    assert!(seen.windows(2).all(|two| two[0] != two[1]), "the Tab key goes on and on: {seen:?}");
+
+    // Filters
+    b.click(&Act::Show(Show::Favorites));
+    assert_eq!(b.names().len(), 3, "only favorites");
+    b.click(&Act::Show(Show::Raw));
+    assert_eq!(b.names().len(), 5, "only shots with a RAW file");
+    b.click(&Act::Show(Show::Videos));
+    assert_eq!(b.names().len(), 0);
+    b.click(&Act::Show(Show::All));
+    b.key(VK_F, CTRL);
+    b.write("velvia");
+    assert!(!b.names().is_empty() && b.app.visible().all(|i| b.app.photos[i].film() == Some("Velvia")), "photos are found by film simulation, {:?}", b.names());
+    b.shot("search");
+    b.tap(VK_ESCAPE);
+    assert_eq!((b.names().len(), &b.app.focus), (14, &Focus::Sheet));
+    b.click(&Act::Sort(Sort::Name));
+    assert_eq!(b.names()[0], "DSCF2133");
+    b.click(&Act::Sort(Sort::Oldest));
+    assert_eq!(b.names()[0], "DSCF2133");
+    b.click(&Act::Sort(Sort::Newest));
+    assert_eq!(b.names()[0], "DSCF2146");
+    let wide = b.app.columns;
+    b.click(&Act::Size(TileSize::Small));
+    assert!(b.app.columns > wide);
+    b.click(&Act::Size(TileSize::Large));
+    b.shot("large-tiles");
+    assert!(b.app.columns < wide);
+
+    // All favorites, and everything
+    b.click(&Act::Size(TileSize::Medium));
+    b.click(&Act::Scope(Scope::Favorites));
+    assert_eq!((b.names().len(), b.app.title()), (5, "Favorites".into()));
+    assert!(all_drawn(&b.app));
+    b.shot("5-favorites");
+    b.click(&Act::Scope(Scope::Deep));
+    assert_eq!(b.names().len(), 30, "with subfolders");
+    b.app.close();
+
+    // A narrow window, and what is still known afterwards
+    let mut b = { let (work, scale) = (work.clone(), 1.0); drop(b); Bench::open(&work, &home, (900, 700), scale) };
+    b.shot("6-narrow");
+    assert!(b.app.narrow && b.app.hearts == 5);
+    let data = Data::open(Some(join(&work, "data"))).unwrap();
+    assert_eq!((data.last_folder.as_deref(), data.pins), (Some(home.as_str()), vec![join(&home, "Temples"), home.clone()]), "the folder and the pins are remembered");
+    nothing_wrong(&work);
+}
+
+fn nothing_wrong(work: &str) { assert_eq!(std::fs::read_to_string(join(work, "data\\log.txt")).unwrap_or_default(), "", "nothing went wrong on the way"); }
+
+#[test]
+fn photos_are_seen_large_and_turned() {
+    let work = samples::scratch("large");
+    let home = samples::trip(&work);
+    let mut b = Bench::open(&work, &home, (1440, 850), 1.0);
+    let photo = b.photo("DSCF2146");
+    b.click(&Act::Love(photo));
+    b.click(&Act::Tile(Tile::Photo(photo)));
+    b.tap(VK_RETURN);
+    b.shot("2-large");
+    b.click(&Act::LargeHeart);
+    assert!(!b.app.photos[photo].favorite, "the heart in the large view");
+    b.click(&Act::LargeHeart);
+
+    // Turning
+    let place = |b: &Bench| b.app.picture_place().unwrap();
+    let lying = place(&b);
+    assert!((lying.w / lying.h - 1.5).abs() < 0.01, "{lying:?}");
+    b.click(&Act::Turn(1));
+    let upright = place(&b);
+    assert!((upright.h / upright.w - 1.5).abs() < 0.01 && upright.h > lying.h, "a photo turned to the right stands, and uses the height there is: {upright:?}");
+    b.shot("turned");
+    b.tap(VK_R);
+    assert_eq!(b.app.photos[photo].turn, 2, "R turns on");
+    b.key(VK_R, SHIFT);
+    b.key(VK_R, SHIFT);
+    b.key(VK_R, SHIFT);
+    assert_eq!(b.app.photos[photo].turn, 3, "and Shift+R back, past the start");
+    let left = b.canvas.copy().unwrap();
+    b.click(&Act::Turn(2 + 1));
+    b.click(&Act::Turn(1));
+    assert!(b.canvas.copy().unwrap().data == left.data, "there and back again looks the same");
+    b.click(&Act::CloseLarge);
+    b.shot("turned-tile");
+    let bytes = std::fs::read(join(&home, "DSCF2146.JPG")).unwrap();
+    b.click(&Act::Tick(photo));
+    let other = b.photo("DSCF2144");
+    b.click(&Act::Tick(other));
+    b.app.focus = Focus::Sheet;
+    b.tap(VK_R);
+    assert_eq!((b.app.photos[photo].turn, b.app.photos[other].turn), (0, 1), "all chosen photos turn together");
+    assert!(std::fs::read(join(&home, "DSCF2146.JPG")).unwrap() == bytes, "the file itself isn't touched");
+    b.tap(VK_ESCAPE);
+
+    // On to the next, by button, key and mouse
+    b.app.choose(Tile::Photo(photo), true);
+    b.tap(VK_RETURN);
+    b.click(&Act::Next);
+    assert_eq!(b.app.chosen(), Some(b.photo("DSCF2145")));
+    b.tap(VK_LEFT);
+    assert_eq!(b.app.chosen(), Some(photo));
+    let (x, y) = lying.center();
+    b.app.mouse_down(x, y, Button::Left, 1, Held::default(), None);
+    for step in 1..=20 { b.app.mouse_move(x - step as f32 * 22.0, y, None); b.step(); }
+    b.shot("dragged");
+    b.app.mouse_up(x - 440.0, y, Button::Left);
+    b.settle();
+    assert_eq!(b.app.chosen(), Some(b.photo("DSCF2145")), "pushing a photo aside brings the next one");
+    b.tap(VK_LEFT);
+
+    // Closer
+    b.click_with(&Act::Stage, Button::Left, 2, Held::default());
+    assert!(b.app.large.is_zoomed() && place(&b).w > lying.w * 1.3, "a double click zooms in");
+    b.shot("zoomed");
+    let was = place(&b);
+    b.app.mouse_down(x, y, Button::Left, 1, Held::default(), None);
+    b.app.mouse_move(x + 60.0, y + 40.0, None);
+    b.app.mouse_up(x + 60.0, y + 40.0, Button::Left);
+    b.settle();
+    let now = place(&b);
+    assert!((now.x - was.x - 60.0).abs() < 2.0 && b.app.chosen() == Some(photo), "a zoomed photo is moved around instead: {was:?} {now:?}");
+    b.click_with(&Act::Stage, Button::Left, 2, Held::default());
+    assert!(!b.app.large.is_zoomed());
+    b.app.wheel(x, y, 3.0, CTRL);
+    b.settle();
+    assert!(b.app.large.is_zoomed(), "Ctrl and the wheel zoom");
+    b.tap(VK_ESCAPE);
+    assert!(!b.app.large.open);
+
+    // Turns are remembered, and go along with a renamed file.
+    std::fs::rename(join(&home, "DSCF2144.JPG"), join(&home, "Harbour.JPG")).unwrap();
+    b.wait("the new name", |app| app.photos.iter().any(|photo| photo.name() == "Harbour"));
+    assert_eq!(b.app.photos[b.photo("Harbour")].turn, 1);
+    b.app.close();
+    drop(b);
+    let b = Bench::open(&work, &home, (1440, 850), 1.0);
+    assert_eq!(b.app.photos[b.photo("Harbour")].turn, 1, "a turned photo is still turned the next time");
+    nothing_wrong(&work);
+}
+
+#[test]
+fn files_are_moved_and_renamed() {
+    let work = samples::scratch("files");
+    let home = samples::trip(&work);
+    let mut b = Bench::open(&work, &home, (1440, 850), 1.0);
+    for name in ["DSCF2146", "DSCF2140"] { let photo = b.photo(name); b.app.set_favorite(&[photo], true); }
+    b.app.data.favorites.set(&[&vec![crate::media::describe(&join(&home, "Temples\\DSCF2130.JPG")).unwrap()], &vec![crate::media::describe(&join(&home, "Temples\\DSCF2129.JPG")).unwrap()]], true).unwrap();
+    b.app.count_hearts();
+    let photo = b.photo("DSCF2146");
+    b.click(&Act::Tile(Tile::Photo(photo)));
+
+    b.tap(VK_F2);
+    assert!(b.app.ask.is_some(), "renaming asks for a name");
+    b.write("DSCF2145");
+    b.click(&Act::AskMain);
+    assert!(b.app.ask.as_ref().is_some_and(|ask| ask.wrong.is_some()), "a taken name is refused");
+    b.shot("3-rename");
+    b.key(VK_A, CTRL);
+    b.write("Golden pavilion");
+    b.tap(VK_RETURN);
+    let renamed = &b.app.photos[b.photo("Golden pavilion")];
+    assert!(renamed.favorite && renamed.files.len() == 2 && crate::media::is_file(&join(&home, "Golden pavilion.RAF")), "a renamed photo keeps its heart and its RAW file");
+    assert_eq!(b.app.chosen(), Some(b.photo("Golden pavilion")), "and stays chosen");
+
+    let said = |b: &Bench| match &b.app.bar { Bar::Said { text, undo } => (text.clone(), *undo), _ => (String::new(), false) };
+    let shots = vec![renamed.files.iter().map(|file| file.path.clone()).collect()];
+    b.app.transfer(shots, &join(&home, "Prints"), true);
+    b.settle();
+    assert_eq!((b.names().len(), said(&b)), (13, ("Moved 1 photo to Prints.".into(), true)));
+    assert_eq!(b.app.data.favorites.count_in(&join(&home, "Prints")), 1, "a moved photo keeps its heart");
+    b.click(&Act::Undo);
+    b.wait("the way back", |app| app.visible().count() == 14);
+    assert!(b.app.photos[b.photo("Golden pavilion")].favorite, "undo brings it back with its heart");
+
+    let photo = b.photo("DSCF2140");
+    b.settle();
+    b.app.choose(Tile::Photo(photo), true);
+    b.tap(VK_DELETE);
+    b.shot("4-delete");
+    b.click(&Act::AskSide);
+    assert!(b.app.ask.is_none() && crate::media::exists(&join(&home, "DSCF2140.JPG")), "cancel deletes nothing");
+    b.tap(VK_DELETE);
+    b.click(&Act::AskMain);
+    b.settle();
+    assert!(b.names().len() == 13 && !crate::media::exists(&join(&home, "DSCF2140.JPG")) && !crate::media::exists(&join(&home, "DSCF2140.RAF")), "a photo goes together with its RAW file");
+
+    // Folders
+    let temples = join(&home, "Temples");
+    b.app.toggle_pin(&temples);
+    b.app.toggle_pin(&home);
+    b.settle();
+    b.app.receive(vec![temples.clone()], &join(&home, "Prints"), true);
+    b.settle();
+    assert_eq!(b.app.data.favorites.count_in(&join(&home, "Prints\\Temples")), 2, "a moved folder keeps the hearts in it");
+    assert_eq!(b.app.data.pins, [join(&home, "Prints\\Temples"), home.clone()], "and its pin");
+    b.click(&Act::Undo);
+    b.wait("the folder", |app| app.folders.iter().any(|folder| folder.entry.name == "Temples" && folder.hearts == 2));
+    assert_eq!(b.app.data.pins, [temples.clone(), home.clone()]);
+    b.app.receive(vec![join(&home, "DSCF2145.JPG")], &join(&home, "Empty"), false);
+    b.wait("the copy", |app| app.folders.iter().any(|folder| folder.entry.name == "Empty" && folder.contents().as_deref() == Some("1 photo")));
+    assert!(crate::media::is_file(&join(&home, "DSCF2145.JPG")), "copying leaves the original, and the folder's tile shows the new photo");
+    b.settle();
+    b.key(VK_N, Held { ctrl: true, shift: true, alt: false });
+    b.write("Best of");
+    b.tap(VK_RETURN);
+    b.settle();
+    assert!(matches!(b.app.current, Some(Tile::Folder(i)) if b.app.folders[i].entry.name == "Best of"), "a new folder is chosen right away");
+    b.wait("the new folder in the side bar", |app| app.tree.nodes.iter().any(|node| node.name == "Best of"));
+
+    // Dropping
+    let photo = b.photo("DSCF2143");
+    b.app.choose(Tile::Photo(photo), true);
+    b.settle();
+    let files = b.app.load_of(photo);
+    assert_eq!(files.len(), 2, "both files of a shot are dragged");
+    b.app.scrolls[0].jump(0.0);
+    b.app.dirty = true;
+    b.settle();
+    let best = b.app.folders.iter().position(|folder| folder.entry.name == "Best of").unwrap();
+    let (x, y) = b.place(&Act::Tile(Tile::Folder(best))).center();
+    let drop = |b: &mut Bench, x, y, ctrl, files: &[String]| crate::window::drop_at(&mut b.app, x, y, files, ctrl, false, true);
+    assert_eq!(drop(&mut b, x, y, false, &files), (Effect::Move, join(&home, "Best of")));
+    b.shot("dropping");
+    assert_eq!(drop(&mut b, x, y, true, &files).0, Effect::Copy);
+    let (sx, sy) = b.place(&Act::Sheet).center();
+    assert_eq!(drop(&mut b, sx, sy, false, &files).0, Effect::None, "nothing happens where it already is");
+    assert_eq!(b.app.target, None);
+    let (effect, target) = drop(&mut b, x, y, false, &files);
+    b.app.take_drop(files, &target, effect);
+    b.app.target = None;
+    b.settle();
+    assert!(crate::media::is_file(&join(&home, "Best of\\DSCF2143.RAF")) && b.names().len() == 12);
+
+    // Changes made by other programs
+    for kind in ["JPG", "RAF"] { std::fs::rename(join(&home, &format!("Golden pavilion.{kind}")), join(&home, &format!("outside.{}", kind.to_lowercase()))).unwrap(); }
+    b.wait("the new name", |app| app.photos.iter().any(|photo| photo.name() == "outside" && photo.favorite));
+    std::fs::remove_dir_all(&home).unwrap();
+    b.wait("the missing folder", |app| app.trouble.is_some() || app.folder != home);
+    b.shot("gone");
+}
+
+#[test]
+fn a_video_is_played() {
+    let work = samples::scratch("film");
+    let home = join(&work, "Videos");
+    std::fs::create_dir_all(&home).unwrap();
+    samples::video(&home, "a.mp4", None);
+    let data = std::fs::read(join(&home, "a.mp4")).unwrap();
+    samples::lay_on_its_side(&samples::put(&home, "b.mp4", Some(&data), None));
+    samples::put(&home, "c.mp4", Some(b"not a video"), None);
+    let mut b = Bench::open(&work, &home, (1440, 850), 1.0);
+    b.click(&Act::Sort(Sort::Name));
+    assert_eq!(b.names(), ["a", "b", "c"]);
+    let photo = b.photo("a");
+    b.app.data.volume = 0.8;
+    b.app.data.muted = false;
+    // Nobody wants to hear the checks.
+    b.app.data.muted = true;
+    b.app.choose(Tile::Photo(photo), true);
+    b.tap(VK_RETURN);
+    b.shot("film-still");
+    let film = |app: &App| app.large.film.as_ref().map(|film| (film.playing, film.position(), film.picture.is_some())).unwrap_or_default();
+    b.point(&Act::Play);
+    let (x, y) = b.place(&Act::Play).center();
+    b.app.mouse_down(x, y, Button::Left, 1, Held::default(), None);
+    b.app.mouse_up(x, y, Button::Left);
+    b.wait("the video", |app| film(app).2 && film(app).1 > 0.2);
+    b.tap(VK_SPACE);
+    assert!(!film(&b.app).0, "the space bar stops it");
+    b.shot("film-1");
+
+    // Sound
+    let sound = |b: &Bench| b.app.large.film.as_ref().unwrap().heard();
+    assert_eq!(sound(&b), (0.8, true));
+    let bar = b.place(&Act::Volume);
+    let press = |b: &mut Bench, x: f32| { b.app.mouse_move(x, bar.center().1, None); b.app.mouse_down(x, bar.center().1, Button::Left, 1, Held::default(), None); b.app.mouse_up(x, bar.center().1, Button::Left); b.settle(); };
+    b.app.mouse_move(x, y, None);
+    b.settle();
+    // Very quiet, and only for a moment: the video stands still.
+    press(&mut b, bar.x + bar.w * 0.25);
+    let (volume, muted) = sound(&b);
+    assert!((volume - 0.25).abs() < 0.08 && !muted, "the slider sets how loud it is, and ends the silence: {volume}");
+    b.tap(VK_DOWN);
+    assert!((sound(&b).0 - volume + 0.05).abs() < 0.011, "the arrow down makes it quieter");
+    b.tap(VK_UP);
+    b.tap(VK_M);
+    assert!(sound(&b).1, "M switches the sound off");
+    b.click(&Act::Mute);
+    assert!(!sound(&b).1);
+    b.click(&Act::Mute);
+    let known = Data::open(Some(join(&work, "data"))).unwrap();
+    assert!(known.muted && (known.volume - sound(&b).0).abs() < 0.011, "the next video is as loud: {}", known.volume);
+
+    // Turning
+    let place = b.app.picture_place().unwrap();
+    assert!((place.w / place.h - 16.0 / 9.0).abs() < 0.02, "{place:?}");
+    b.tap(VK_R);
+    let upright = b.app.picture_place().unwrap();
+    assert!((upright.h / upright.w - 16.0 / 9.0).abs() < 0.02, "a video is turned, too: {upright:?}");
+    b.shot("film-turned");
+
+    // To the end, and from the start again
+    let seek = b.place(&Act::Seek);
+    let (sx, sy) = (seek.x + seek.w * 0.9, seek.center().1);
+    b.app.mouse_move(sx, sy, None);
+    b.app.mouse_down(sx, sy, Button::Left, 1, Held::default(), None);
+    b.app.mouse_up(sx, sy, Button::Left);
+    b.wait("the place near the end", |app| film(app).1 > 1.6);
+    b.tap(VK_SPACE);
+    b.wait("the end", |app| !film(app).0);
+    b.settle();
+    b.tap(VK_SPACE);
+    b.wait("the start", |app| film(app).0 && film(app).1 < 1.5);
+    b.app.play_or_pause();
+
+    // One that lies on its side, as phones write them
+    b.tap(VK_RIGHT);
+    assert!(b.app.large.film.is_none(), "going on ends the video");
+    let still = b.app.picture_place().unwrap();
+    b.shot("film-side-still");
+    b.tap(VK_SPACE);
+    b.wait("the second video", |app| film(app).2 && film(app).1 > 0.2);
+    b.app.play_or_pause();
+    b.settle();
+    b.shot("film-side");
+    let shown = b.app.picture_place().unwrap();
+    assert!(still.h > still.w && (shown.w - still.w).abs() < 3.0 && (shown.h - still.h).abs() < 3.0, "it stands upright, still and playing: {still:?} {shown:?}");
+
+    b.tap(VK_RIGHT);
+    b.tap(VK_SPACE);
+    b.wait("the message", |app| app.large.broken);
+    b.settle();
+    b.shot("film-broken");
+    b.tap(VK_ESCAPE);
+    assert!(b.app.large.film.is_none() && !b.app.large.open, "closing the large view ends the video");
+}
+
+/// Looks at a folder of one's own, given in GALLERY_LOOK.
+#[test]
+#[ignore = "needs a folder, given in GALLERY_LOOK"]
+fn look() {
+    let folder = std::env::var("GALLERY_LOOK").expect("GALLERY_LOOK");
+    let work = samples::scratch("look");
+    let mut bench = Bench::open(&work, &folder, (1440, 850), 1.0);
+    bench.shot("sheet");
+    let first = bench.app.visible().next();
+    if let Some(i) = first {
+        bench.click(&Act::Tile(Tile::Photo(i)));
+        bench.click(&Act::Love(i));
+        bench.click(&Act::Tick(i));
+        bench.shot("chosen");
+        bench.tap(VK_RETURN);
+        bench.shot("large");
+    }
+}
+
+/// Draws the pictures for the README into the folder in GALLERY_DOCS. They show their paths, so the photos go where GALLERY_SCRATCH says.
+#[test]
+#[ignore = "needs a folder for the pictures, given in GALLERY_DOCS"]
+fn pictures_for_the_readme() {
+    let docs = std::env::var("GALLERY_DOCS").expect("GALLERY_DOCS");
+    let work = samples::scratch("Japan");
+    let home = samples::trip(&work);
+    std::fs::remove_dir(join(&home, "Empty")).unwrap();
+    let clip = samples::video(&home, "Morning walk.mp4", crate::time::read("2026-12-24T09:12:00Z"));
+    let portraits = join(&work, "Portraits");
+    samples::put(&portraits, "one.jpg", Some(&samples::picture(5, 900, 600)), None);
+    let data = std::env::temp_dir().join("gallery-plus-readme").to_string_lossy().into_owned();
+    let _ = std::fs::remove_dir_all(&data);
+    std::fs::create_dir_all(&data).unwrap();
+    {
+        let mut data = Data::open(Some(join(&data, "data"))).unwrap();
+        for folder in [&home, &portraits] { data.pin(folder, true); }
+    }
+    let mut b = Bench::open(&data, &home, (1440, 860), 1.25);
+    // Nobody needs to know which other drives this PC has, or how full it is.
+    let save = |b: &mut Bench, name: &str| { b.app.tree.nodes.retain(|node| node.icon != kit::Icon::Drive || node.path.starts_with('C')); b.app.space = Some(("C:".into(), Some(Some((412 << 30, 1000 << 30))))); b.app.dirty = true; b.step(); std::fs::write(join(&docs, name), b.canvas.copy().unwrap().png().unwrap()).unwrap(); };
+    for name in ["DSCF2146", "DSCF2144", "DSCF2140", "DSCF2137"] { let photo = b.photo(name); b.app.set_favorite(&[photo], true); }
+    let temples = b.app.folders.iter().position(|folder| folder.entry.name == "Temples").unwrap();
+    b.click_with(&Act::Tile(Tile::Folder(temples)), Button::Left, 2, Held::default());
+    for i in [1, 3] { b.app.set_favorite(&[i], true); }
+    b.click(&Act::Up);
+    let photo = b.photo("DSCF2142");
+    b.app.choose(Tile::Photo(photo), true);
+    b.key(VK_R, SHIFT);
+    let photo = b.photo("DSCF2146");
+    b.app.choose(Tile::Photo(photo), true);
+    b.app.mouse_leave();
+    b.settle();
+    save(&mut b, "folder.png");
+    b.app.open_scope(crate::app::Scope::Favorites);
+    b.settle();
+    save(&mut b, "favorites.png");
+    b.app.open_folder(&home, None);
+    b.settle();
+    let photo = b.photo("DSCF2143");
+    b.click(&Act::Tile(Tile::Photo(photo)));
+    b.tap(VK_RETURN);
+    b.app.mouse_leave();
+    b.settle();
+    save(&mut b, "large.png");
+    b.tap(VK_ESCAPE);
+    let photo = b.app.photos.iter().position(|photo| photo.files[0].path == clip).unwrap();
+    b.app.choose(Tile::Photo(photo), true);
+    b.tap(VK_RETURN);
+    b.tap(VK_SPACE);
+    b.wait("the video", |app| app.large.film.as_ref().is_some_and(|film| film.picture.is_some() && film.position() > 0.5));
+    b.tap(VK_SPACE);
+    b.app.data.volume = 0.7;
+    b.app.data.muted = false;
+    let (x, y) = b.place(&Act::Volume).center();
+    b.app.mouse_move(x, y, None);
+    save(&mut b, "video.png");
+}
