@@ -21,6 +21,17 @@ const POINTS: [(f32, f32); 5] = [(38.2946, 51.6963), (73.5318, 51.5014), (56.025
 /// How sure the first network has to be, and how much of the shorter side of a photo a face takes at least. Anybody smaller is only passing by.
 const SURE: f32 = 0.75;
 const SMALLEST: f32 = 0.028;
+/// How wide a face has to be in points to be recognized at all, and to be clear.
+const LEAST: f32 = 40.0;
+const CLEAR: f32 = 48.0;
+/// How far the nose may be from the middle between the eyes, as a part of the way between them, and how far those are apart at least, as a part
+/// of the width of the face. From the side, everybody looks much the same.
+const ASIDE: f32 = 0.35;
+const APART: f32 = 0.33;
+/// How much the second network has to say about a clear face. It says little about one that is dark, blurred or covered.
+const SAYS: f32 = 11.0;
+/// From here on, a face is as much like no face at all that it says nothing about who it is.
+const NOTHING: f32 = 0.33;
 
 /// What a face looks like, as numbers whose squares add up to `ONE` squared.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -35,13 +46,27 @@ impl Look {
         Look(look)
     }
 
+    pub fn part(&self, at: usize) -> f32 { self.0[at] as f32 / ONE }
+    pub fn parts(&self) -> impl Iterator<Item = f32> + '_ { self.0.iter().map(|part| *part as f32 / ONE) }
+
     /// 1 for the same face, around 0 for two people.
     pub fn like(&self, other: &Look) -> f32 { self.0.iter().zip(&other.0).map(|(one, other)| *one as i32 * *other as i32).sum::<i32>() as f32 / (ONE * ONE) }
 }
 
-/// A face, with its place as parts of the upright photo, from 0 to 1.
+/// A face, with its place as parts of the upright photo, from 0 to 1, and how well it shows who it is.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Face { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub look: Look, pub good: f32 }
+
+impl Face {
+    /// Only clear faces say who there is. The others can be one of them.
+    pub fn is_clear(&self) -> bool { self.good >= 1.0 }
+
+    /// Whether the other one is at the same place.
+    pub fn is_at(&self, other: &Face) -> bool {
+        let (w, h) = ((self.x + self.w).min(other.x + other.w) - self.x.max(other.x), (self.y + self.h).min(other.y + other.h) - self.y.max(other.y));
+        w > 0.0 && h > 0.0 && w * h * 3.0 > self.w * self.h + other.w * other.h
+    }
+}
 
 /// A place where a face seems to be, in points of the photo.
 #[derive(Clone, Copy, Debug)]
@@ -53,6 +78,13 @@ impl Spot {
         let h = (self.y + self.h).min(other.y + other.h) - self.y.max(other.y);
         let both = w.max(0.0) * h.max(0.0);
         both / (self.w * self.h + other.w * other.h - both).max(1.0)
+    }
+
+    fn is_from_the_front(&self) -> bool {
+        let [left, right, nose, ..] = self.points;
+        let (x, y) = (right.0 - left.0, right.1 - left.1);
+        let aside = ((nose.0 - (left.0 + right.0) / 2.0) * x + (nose.1 - (left.1 + right.1) / 2.0) * y) / (x * x + y * y).max(1.0);
+        aside.abs() < ASIDE && x.hypot(y) >= APART * self.w
     }
 }
 
@@ -88,18 +120,26 @@ impl Finder {
 
     /// All faces in an upright photo that are large and clear enough to be recognized, the largest first.
     pub fn faces(&self, photo: &Pixels) -> Result<Vec<Face>> {
+        if is_drawn(photo) { return Ok(Vec::new()); }
         // The network knows faces of up to half its page. Closer ones it only finds in a smaller picture.
         let mut spots = self.spots(photo, PAGE)?;
         spots.extend(self.spots(photo, PAGE * 3 / 8)?);
         spots.sort_by(|one, other| other.sure.total_cmp(&one.sure));
         let mut kept: Vec<Spot> = Vec::new();
         for spot in spots { if kept.iter().all(|other| other.overlap(&spot) < 0.3) { kept.push(spot); } }
-        kept.retain(|spot| spot.w.min(spot.h) >= SMALLEST * photo.w.min(photo.h) as f32 && spot.w >= 24.0);
+        kept.retain(|spot| spot.w.min(spot.h) >= SMALLEST * photo.w.min(photo.h) as f32 && spot.w >= LEAST);
         kept.sort_by(|one, other| (other.w * other.h).total_cmp(&(one.w * one.h)));
-        kept.iter().map(|spot| {
+        let mut faces = Vec::with_capacity(kept.len());
+        for spot in kept {
+            let (look, says) = self.look(&upright(photo, &spot.points))?;
+            let nothing = look.like(&NO_FACE);
+            if nothing >= NOTHING { continue; }
+            let good = says * (1.0 - nothing) / SAYS;
+            let good = if spot.w >= CLEAR && spot.is_from_the_front() { good } else { good.min(0.9) };
             let (w, h) = (photo.w as f32, photo.h as f32);
-            Ok(Face { x: spot.x / w, y: spot.y / h, w: spot.w / w, h: spot.h / h, look: self.look(photo, spot)?, good: goodness(spot) })
-        }).collect()
+            faces.push(Face { x: spot.x / w, y: spot.y / h, w: spot.w / w, h: spot.h / h, look, good });
+        }
+        Ok(faces)
     }
 
     /// Where faces seem to be, looking at the photo with its longer side this long.
@@ -129,9 +169,8 @@ impl Finder {
         Ok(spots)
     }
 
-    /// What this face looks like. Its mirror image is looked at, too, because that makes no difference to who it is.
-    fn look(&self, photo: &Pixels, spot: &Spot) -> Result<Look> {
-        let face = upright(photo, &spot.points);
+    /// What this face looks like, and how much the network has to say about it. The mirror image is looked at, too, because that makes no difference to who it is.
+    fn look(&self, face: &[f32]) -> Result<(Look, f32)> {
         let mut all = vec![0.0f32; 128];
         for mirrored in [false, true] {
             let mut data = vec![0.0f32; 3 * FACE * FACE];
@@ -143,18 +182,23 @@ impl Finder {
             let said = ask(&self.knows, "data", &[1, 3, FACE as i64, FACE as i64], &data, &["fc1".into()])?;
             for (sum, number) in all.iter_mut().zip(&said[0]) { *sum += number; }
         }
-        Ok(Look::of(&all))
+        Ok((Look::of(&all), all.iter().map(|number| number * number).sum::<f32>().sqrt()))
     }
 }
 
-/// How well a face shows who it is: large, clear and seen from the front, from 0 to 1. The best one stands for its person.
-fn goodness(spot: &Spot) -> f32 {
-    let [left, right, nose, ..] = spot.points;
-    let eyes = (right.0 - left.0).hypot(right.1 - left.1).max(1.0);
-    // From the front, the nose is in the middle between the eyes.
-    let aside = (((nose.0 - (left.0 + right.0) / 2.0) * (right.0 - left.0) + (nose.1 - (left.1 + right.1) / 2.0) * (right.1 - left.1)) / (eyes * eyes)).abs();
-    let front = (1.0 - aside * 1.6).clamp(0.1, 1.0) * (eyes / spot.w.max(1.0) / 0.4).clamp(0.3, 1.0);
-    spot.sure * front * (spot.w / 220.0).clamp(0.15, 1.0)
+/// Whether this is a drawing, a picture of a game or of a program, and no photo: in a photo, two neighbors are hardly ever exactly the same.
+/// Only where it is all white or black they are, as behind somebody in a passport photo. So the rest has to look drawn, too.
+fn is_drawn(photo: &Pixels) -> bool {
+    let (w, h) = (photo.w as usize, photo.h as usize);
+    let step = w.max(h).div_ceil(400).max(1);
+    let color = |x: usize, y: usize| &photo.data[(y * w + x) * 4..][..3];
+    let (mut same, mut plain, mut all) = (0, 0, 0);
+    for y in (0..h).step_by(step) { for x in (step..w).step_by(step) {
+        let here = color(x, y);
+        all += 1;
+        if here == color(x - step, y) { same += 1; plain += (here.iter().all(|part| *part <= 6) || here.iter().all(|part| *part >= 249)) as usize; }
+    } }
+    same * 2 > all && (same - plain) * 4 > all - plain
 }
 
 /// A smaller picture, three colors a point. Every point is the middle of all it stands for.
@@ -226,4 +270,74 @@ fn upright(photo: &Pixels, points: &[(f32, f32); 5]) -> Vec<f32> {
         for n in 0..3 { face[(row * FACE + column) * 3 + n] = sum[n] / (many * many) as f32; }
     } }
     face
+}
+
+/// What the second network says about pictures without anything in them: noise, plain colors, slopes and stripes. Faces that say nothing look like that, too.
+/// Made by the check below.
+const NO_FACE: Look = Look([-14, 15, 28, -3, 36, 35, -6, -36, -25, -20, -10, 16, 8, 2, 33, -9, -21, -11, -63, -11, -42, -44, 12, -18, 8, 40, 10, 5, -14, -14, 12, 3, 20, -9, 9, 14, 11, 50, 6, 34, -16, -32, 40, -11, 21, 42, -12, 39, -7, -24, 13, -16, 30, 10, -48, 22, 20, 32, -29, 12, 2, 6, -58, -44, 22, -31, 27, 27, 50, 30, 20, 7, -24, -26, 25, 6, 3, 4, -31, -15, 22, 26, -7, 34, -35, 28, 15, -20, 10, -10, 10, 10, 62, 80, -21, -9, -15, 16, -2, 33, 19, -22, 19, -72, 15, 2, -7, 28, 44, -22, 11, -17, 27, -36, 14, 20, -14, 3, -6, -3, -2, 0, 24, 23, 44, -53, 4, 20]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::samples::Random;
+
+    /// Pictures of the size of a face, with nothing in them.
+    fn nothing(random: &mut Random, kind: usize) -> Vec<f32> {
+        let mut any = |from: f32, to: f32| from + random.next(10_000) as f32 / 10_000.0 * (to - from);
+        let base = [any(20.0, 200.0), any(20.0, 200.0), any(20.0, 200.0)];
+        let (turn, size, wide) = (any(0.0, 6.3), any(10.0, 100.0), any(6.0, 60.0));
+        let across = any(2.0, 20.0) as usize;
+        let noise: Vec<[f32; 3]> = (0..(across + 1) * (across + 1)).map(|_| [any(0.0, 255.0), any(0.0, 255.0), any(0.0, 255.0)]).collect();
+        let mut face = Vec::with_capacity(FACE * FACE * 3);
+        for y in 0..FACE { for x in 0..FACE {
+            let (u, v) = (x as f32 / FACE as f32, y as f32 / FACE as f32);
+            let along = turn.cos() * u + turn.sin() * v;
+            for color in 0..3 {
+                let value = match kind % 4 {
+                    // Noise from fine to coarse, in color or gray
+                    0 | 1 => {
+                        let (left, top) = (u * across as f32, v * across as f32);
+                        let at = |dx: usize, dy: usize| noise[(top as usize + dy) * (across + 1) + left as usize + dx][if kind % 4 == 0 { color } else { 0 }];
+                        let (right, down) = (left.fract(), top.fract());
+                        (at(0, 0) * (1.0 - right) + at(1, 0) * right) * (1.0 - down) + (at(0, 1) * (1.0 - right) + at(1, 1) * right) * down
+                    }
+                    2 => along * (size * 3.0 - 165.0) + base[color],
+                    _ => (along * wide).sin() * size + base[color],
+                };
+                face.push(value.clamp(0.0, 255.0));
+            }
+        } }
+        face
+    }
+
+    #[test]
+    fn drawings_are_no_photos() {
+        // What is in the middle, and what is around it
+        let picture = |around: u8, noise: usize, colors: usize| {
+            let mut random = Random(9);
+            let (w, h) = (900, 600);
+            let data = (0..w * h).flat_map(|at| {
+                let (x, y) = (at % w, at / w);
+                let is_middle = (300..600).contains(&x) && y > 100;
+                let value = if is_middle { (60 + (x / 60 + y / 60) % colors * 20 + random.next(noise)) as u8 } else { around };
+                [value, value / 2 + if is_middle { 0 } else { around - around / 2 }, value, 255]
+            }).collect();
+            Pixels { w: w as u32, h: h as u32, data }
+        };
+        assert!(!is_drawn(&picture(255, 12, 5)) && !is_drawn(&picture(0, 12, 5)), "somebody in front of a wall that is all white or black");
+        assert!(is_drawn(&picture(255, 1, 5)) && is_drawn(&picture(0, 1, 5)) && is_drawn(&picture(90, 1, 5)));
+    }
+
+    #[test]
+    fn it_knows_what_no_face_looks_like() {
+        kit::system::start_com();
+        let finder = Finder::open(&crate::media::join(env!("CARGO_MANIFEST_DIR"), "..\\models")).unwrap();
+        // More of them make no difference that matters.
+        let (mut random, mut sum) = (Random(7), [0.0f32; 128]);
+        let many = if std::env::var_os("GALLERY_NO_FACE").is_some() { 400 } else { 48 };
+        for kind in 0..many { for (sum, part) in sum.iter_mut().zip(finder.look(&nothing(&mut random, kind)).unwrap().0.parts()) { *sum += part; } }
+        let middle = Look::of(&sum);
+        if many == 400 { println!("const NO_FACE: Look = Look({:?});", middle.0); }
+        assert!(middle.like(&NO_FACE) > 0.9, "{}", middle.like(&NO_FACE));
+    }
 }

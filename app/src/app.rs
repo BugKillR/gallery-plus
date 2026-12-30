@@ -631,7 +631,7 @@ impl App {
         let place = self.current.and_then(|tile| self.place_of(tile));
         let (show_place, sight) = (self.scope != Scope::Folder, self.sight());
 
-        // Everybody stays where they are, but at the end of a search those in the most photos come first.
+        // Everybody stays where they are, but at the end of a search those in the most photos come first. Those with a name are always before the others.
         let stay = self.finding.sorted || self.finding.stop.is_some();
         if self.scope == Scope::People && !stay { self.finding.sorted = true; }
         let places: HashMap<u32, usize> = self.persons.iter().filter(|_| stay).enumerate().map(|(i, one)| (one.shown.who, i)).collect();
@@ -642,7 +642,7 @@ impl App {
             None => Person::new(shown),
         }).collect();
         if self.scope == Scope::People && !self.persons.iter().any(|one| one.shown.hidden) { self.finding.all = false; }
-        self.persons.sort_by_key(|one| places.get(&one.shown.who).copied().unwrap_or(usize::MAX));
+        self.persons.sort_by_key(|one| (one.shown.name.is_none(), places.get(&one.shown.who).copied().unwrap_or(usize::MAX)));
 
         let mut before: HashMap<String, Photo> = std::mem::take(&mut self.photos).into_iter().map(|photo| (key(photo.path()), photo)).collect();
         let mut photos = Vec::with_capacity(found.shots.len());

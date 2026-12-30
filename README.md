@@ -107,14 +107,15 @@ An album is a folder that only exists in Gallery+. It remembers which photos bel
 Open **People** in the side bar, right below the favorites, and click **Find people**. The app then goes through the photos in Pictures, Desktop and Downloads,
 in your pinned folders and in the folder that is open. That takes a while the first time, and you can go on using the app. Later it only looks at new photos.
 
-- Whoever is in at least 3 photos shows up. Open somebody to see all photos they are in, and give them a name with **Add a name**.
+- Whoever is in at least 3 photos shows up. Open somebody to see all photos they are in, and give them a name with **Add a name**. Those with a name come first.
 - Everybody is shown with the newest photo they are in. To choose another one, right-click it among their photos and choose **Change cover image**.
   Then drag it into place in the circle, and zoom with the slider or the mouse wheel.
 - If somebody is there twice, give both the same name. The app asks, and then puts them together.
 - If a photo is with the wrong person, right-click it and choose **Not this person**.
 - To leave somebody out, right-click them and choose **Hide this person**. The **Folders** button shows them again.
 - With the **Folders** button you also choose which folders are looked through, and make the app forget all people.
-- Faces from the side, in the dark or very small ones can be missed or mixed up.
+- Only faces that can be made out clearly count. Those that are blurred, very dark, very small or seen from the side are left out if it isn't certain whose they are.
+- Drawings, games and pictures of programs are mostly left out.
 
 Finding and recognizing faces happens on your PC, without the internet. What the app knows about faces is kept in `people.json` and `faces.bin` beside the favorites, and is sent nowhere.
 

@@ -108,14 +108,15 @@ Albüm, yalnızca Gallery+'ta var olan bir klasördür. Hangi fotoğrafların bi
 Kenar çubuğunda favorilerin hemen altındaki **People** (kişiler) sayfasını açıp **Find people** (kişileri bul) düğmesine basın. Uygulama Resimler, Masaüstü ve İndirilenler
 klasörlerindeki, sabitlediğiniz klasörlerdeki ve açık olan klasördeki fotoğraflara bakar. İlk sefer biraz sürer, bu sırada uygulamayı kullanmaya devam edebilirsiniz. Sonra yalnızca yeni fotoğraflara bakar.
 
-- En az 3 fotoğrafta olan herkes burada görünür. Bir kişinin bütün fotoğraflarını görmek için ona çift tıklayın, **Add a name** (ad ekle) ile adını yazın.
+- En az 3 fotoğrafta olan herkes burada görünür. Bir kişinin bütün fotoğraflarını görmek için ona çift tıklayın, **Add a name** (ad ekle) ile adını yazın. Adı olanlar üstte durur.
 - Herkes, içinde bulunduğu en yeni fotoğrafla görünür. Başka birini seçmek için kişinin fotoğrafları arasında ona sağ tıklayıp **Change cover image** (kapak resmini değiştir) seçeneğine basın.
   Sonra resmi yuvarlağın içinde sürükleyip yerleştirin, kaydırıcıyla ya da fare tekerleğiyle yakınlaştırın.
 - Aynı kişi iki kez görünüyorsa ikisine de aynı adı verin. Uygulama sorar ve ikisini birleştirir.
 - Bir fotoğraf yanlış kişideyse ona sağ tıklayıp **Not this person** (bu kişi değil) seçeneğine basın.
 - Birini görmek istemiyorsanız ona sağ tıklayıp **Hide this person** (bu kişiyi gizle) seçeneğine basın. **Folders** (klasörler) düğmesi onu yeniden gösterir.
 - Hangi klasörlere bakılacağını da **Folders** düğmesiyle seçersiniz. Uygulamaya bütün kişileri unutturmak da oradadır.
-- Yandan görünen, karanlıkta kalan ya da çok küçük yüzler atlanabilir veya karışabilir.
+- Yalnızca net seçilebilen yüzler sayılır. Bulanık, çok karanlık, çok küçük ya da yandan görünen yüzler, kime ait oldukları kesin değilse dışarıda bırakılır.
+- Çizimler, oyunlar ve program görüntüleri çoğunlukla dışarıda bırakılır.
 
 Yüzler bilgisayarınızda, internet olmadan bulunur ve tanınır. Uygulamanın yüzler hakkında bildikleri favorilerin yanındaki `people.json` ve `faces.bin` dosyalarında durur, hiçbir yere gönderilmez.
 

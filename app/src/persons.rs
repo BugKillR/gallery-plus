@@ -157,6 +157,8 @@ impl App {
             return None;
         }
         if let Err(error) = self.data.people.rename(who, name) { return Some(why(&error)); }
+        // They move to where they belong now.
+        self.finding.sorted = false;
         self.refresh();
         None
     }

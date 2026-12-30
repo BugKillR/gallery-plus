@@ -3,6 +3,7 @@
 
 mod access;
 mod albums;
+mod alike;
 mod app;
 #[cfg(test)]
 mod checks;

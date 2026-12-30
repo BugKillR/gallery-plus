@@ -895,6 +895,18 @@ fn people_are_found_by_their_faces() {
     assert_eq!((photos(&b), said(&b)), (vec![16, 8, 8, 8], "The photos of both are under Ada now."), "two of the photos show both");
     b.click(&Act::Undo);
     assert_eq!(photos(&b), [9, 8, 8, 8, 9], "whoever comes back does so at the end");
+    // Those with a name come first.
+    let names = |b: &Bench| b.app.persons.iter().map(|one| one.shown.name.clone().unwrap_or_default()).collect::<Vec<_>>();
+    b.click(&Act::NamePerson(3));
+    b.write("Can");
+    b.tap(VK_RETURN);
+    assert_eq!((photos(&b), names(&b)), (vec![9, 8, 9, 8, 8], ["Ada", "Can", "", "", ""].map(str::to_owned).to_vec()));
+    b.shot("people-order");
+    let act = Act::Tile(Tile::Person(1));
+    from_menu(&mut b, &act, "Rename");
+    b.tap(VK_BACK);
+    b.tap(VK_RETURN);
+    assert_eq!((photos(&b), names(&b)[0].as_str()), (vec![9, 9, 8, 8, 8], "Ada"));
     b.app.search.set("ad");
     b.app.set(crate::app::Timer::Search, 1);
     b.settle();
@@ -929,7 +941,8 @@ fn people_are_found_by_their_faces() {
     let cover = |b: &Bench| b.app.persons.iter().find(|one| one.shown.name.is_some()).unwrap().shown.cover.clone();
     let Tile::Photo(first) = b.app.tiles[0] else { panic!("a photo") };
     let newest = b.app.photos[first].path().to_owned();
-    let other = b.app.photos.iter().position(|photo| photo.name().ends_with("3010")).unwrap();
+    // One in which they are alone
+    let other = b.app.photos.iter().position(|photo| { let number = photo.name()[4..].parse::<usize>().unwrap() - 3000; number < 30 && number % 6 == 4 }).unwrap();
     let chosen = b.app.photos[other].path().to_owned();
     from_menu(&mut b, &Act::Tile(Tile::Photo(other)), "Change cover image");
     b.wait("the photo", |app| app.ask.as_ref().unwrap().cutting.as_ref().unwrap().frame.is_some());

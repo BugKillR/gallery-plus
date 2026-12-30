@@ -230,14 +230,17 @@ pub fn family(work: &str) -> String {
         std::thread::scope(|threads| {
             let making: Vec<_> = (0..36).map(|i| { let sheet = &sheet; threads.spawn(move || {
                 kit::system::start_com();
-                // Each is cut out and made three times as large, softly.
+                // Each is cut out and made three times as large, softly, with a little noise as every camera has it.
+                let mut random = Random(i as u64 + 1);
                 let (left, top) = (i % 6 * w, i / 6 * h);
                 let point = |x: usize, y: usize, part: usize| sheet.data[((top + y.min(h - 1)) * sheet.w as usize + left + x.min(w - 1)) * 4 + part] as usize;
                 let mut data = Vec::with_capacity(w * h * 36);
-                for y in 0..h * 3 { for x in 0..w * 3 { for part in 0..4 {
+                for y in 0..h * 3 { for x in 0..w * 3 {
+                    let noise = random.next(4) + random.next(4);
+                    for part in 0..4 {
                     let ((x, right), (y, below)) = ((x / 3, x % 3), (y / 3, y % 3));
                     let line = |y: usize| point(x, y, part) * (3 - right) + point(x + 1, y, part) * right;
-                    data.push(((line(y) * (3 - below) + line(y + 1) * below) / 9) as u8);
+                    data.push(((line(y) * (3 - below) + line(y + 1) * below) / 9 + noise).saturating_sub(3).min(255) as u8);
                 } } }
                 Pixels { w: w as u32 * 3, h: h as u32 * 3, data }.jpeg(0.88).unwrap()
             }) }).collect();
