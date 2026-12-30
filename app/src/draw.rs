@@ -60,18 +60,19 @@ pub fn paint(app: &mut App, c: &mut Canvas) -> kit::windows::core::Result<()> {
     let mut ui = Ui::new(c, touch);
 
     (app.wide, app.narrow) = (all.w, all.w < NARROW_BELOW);
-    let (side, details_wide) = app.widths();
+    let (side, details_wide) = if app.full { (0.0, 0.0) } else { app.widths() };
     let (side, info) = (ui.c.snap(side), if app.current.is_some() { ui.c.snap(details_wide) } else { 0.0 });
     let middle = Rect::new(side, 0.0, (all.w - side - info).max(0.0), all.h);
-    app.large.stage = middle.cut(0.0, 0.0, 0.0, 60.0);
-    side_bar(&mut ui, app, Rect::new(0.0, 0.0, side, all.h));
+    app.large.stage = middle.cut(0.0, 0.0, 0.0, if app.full { 0.0 } else { 60.0 });
+    app.large.whole = app.full;
+    if !app.full { side_bar(&mut ui, app, Rect::new(0.0, 0.0, side, all.h)); }
     if app.large.open { large(&mut ui, app, middle); } else {
         let top = head(&mut ui, app, middle);
         let bottom = foot(&mut ui, app, middle);
         sheet(&mut ui, app, Rect::new(middle.x, top, middle.w, (bottom - top).max(0.0)), &mut needs);
     }
     if info > 0.0 { details(&mut ui, app, Rect::new(middle.right(), 0.0, info, all.h), &mut needs); }
-    if !app.narrow { edge(&mut ui, app, Edge::Side, side, all.h); }
+    if !app.narrow && !app.full { edge(&mut ui, app, Edge::Side, side, all.h); }
     if info > 0.0 { edge(&mut ui, app, Edge::Details, middle.right(), all.h); }
     if app.ask.is_some() { question(&mut ui, app, all); }
     if app.menu.is_some() { menu(&mut ui, app, all); }
@@ -112,6 +113,11 @@ fn take_pictures(app: &mut App, c: &Canvas) {
     app.large.scale = c.scale;
     app.large.upload(c);
     if let Some(film) = &mut app.large.film && let Err(error) = film.fetch(c) { app.data.log(&format!("Showing a video failed: {}", error.message())); }
+    // A photo that moves shows its next picture when it is due.
+    if app.large.open && let Some(i) = app.chosen() {
+        let id = app.photos[i].id;
+        if let Some(next) = app.large.play_tape(c, id) { app.set(crate::app::Timer::Tape, next); }
+    }
     // The first time, or in a window of another size, the photo is needed in another size.
     if stage.w > 0.0 && app.large.open && let Some(i) = app.chosen() {
         let photo = &app.photos[i];
@@ -904,11 +910,14 @@ fn large(ui: &mut Pen, app: &mut App, r: Rect) {
     }
     ui.unclip();
 
+    if app.full && app.quiet { return; }
     let middle = stage.y + stage.h / 2.0 - 22.0;
     if app.beside(-1).is_some() { ui.round(Act::Previous, Rect::new(stage.x + 16.0, middle, 44.0, 44.0), Icon::Left, 22.0).name("Previous photo"); }
     if app.beside(1).is_some() { ui.round(Act::Next, Rect::new(stage.right() - 60.0, middle, 44.0, 44.0), Icon::Right, 22.0).name("Next photo"); }
     let Some(i) = app.chosen() else { return };
     let (favorite, corner) = (app.photos[i].favorite, |at: f32| Rect::new(stage.right() - 60.0 - at * 52.0, stage.y + 16.0, 44.0, 44.0));
+    ui.round(Act::Slides, corner(5.0), if app.slides { Icon::Pause } else { Icon::Slides }, 22.0).tip(if app.slides { "Stop the slideshow (S)" } else { "Slideshow (S)" }).name("Slideshow");
+    ui.round(Act::Full, corner(4.0), if app.full { Icon::Small } else { Icon::Full }, 22.0).tip(if app.full { "Leave full screen (F11)" } else { "Full screen (F11)" }).name("Full screen");
     ui.round(Act::Turn(3), corner(3.0), Icon::TurnLeft, 22.0).tip("Turn left (Shift+R)").name("Turn left");
     ui.round(Act::Turn(1), corner(2.0), Icon::TurnRight, 22.0).tip("Turn right (R)").name("Turn right");
     let heart = corner(1.0);
@@ -920,12 +929,19 @@ fn large(ui: &mut Pen, app: &mut App, r: Rect) {
     film_bar(ui, app, stage);
 
     let one = &app.photos[i];
-    let below = Rect::new(r.x + 28.0, stage.bottom(), r.w - 52.0, 60.0);
-    let label = if one.selected { "Unselect" } else { "Select" };
-    let left = ui.button_before(Act::LargeSelect, below.right(), below.y + 30.0, label, Kind::Plain, true, 34.0);
     let (video, exposure) = (app.video_note(), one.info.as_ref().map(|info| info.exposure().join("   ")).unwrap_or_default());
     let parts = if one.is_video() && !video.is_empty() { vec![one.name(), video] } else { vec![one.name(), one.film().unwrap_or(""), &exposure] };
     let text = parts.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("     ");
+    if app.full {
+        // On top of the photo, so it needs something dark behind it.
+        let w = ui.c.width(&text, font(14.0, INK)).min(corner(5.0).x - 64.0 - stage.x);
+        ui.c.fill(Rect::new(stage.x + 16.0, stage.y + 20.0, w + 28.0, 36.0), 6.0, 0xB3101010);
+        ui.c.label(&text, Rect::new(stage.x + 30.0, stage.y + 20.0, w + 1.0, 36.0), font(14.0, INK));
+        return;
+    }
+    let below = Rect::new(r.x + 28.0, stage.bottom(), r.w - 52.0, 60.0);
+    let label = if one.selected { "Unselect" } else { "Select" };
+    let left = ui.button_before(Act::LargeSelect, below.right(), below.y + 30.0, label, Kind::Plain, true, 34.0);
     ui.c.label(&text, Rect::new(below.x, below.y, left - 16.0 - below.x, below.h), font(14.0, QUIET));
 }
 

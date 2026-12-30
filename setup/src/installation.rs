@@ -3,7 +3,7 @@
 use crate::registry::{self, Value};
 use crate::{File, shortcut};
 use kit::system::{known_folder, why};
-use kit::windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_Programs};
+use kit::windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_Programs, SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
 use std::collections::hash_map::RandomState;
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
@@ -21,6 +21,9 @@ pub const SHORTCUT: &str = "Gallery+.lnk";
 pub const LEFTOVER: &str = "GalleryPlus-removed-";
 const UNPACKING: &str = ".setup-unpacking";
 const ABOUT: &str = "Photo explorer";
+/// What Windows calls a photo that is opened with the app.
+pub const PHOTO: &str = "GalleryPlus.Photo";
+const WINDOWS: &str = "Software";
 
 /// Where the app and its shortcuts go. All of it belongs to the user, so no administrator is needed.
 #[derive(Clone, Debug)]
@@ -33,6 +36,8 @@ pub struct Places {
     pub data: PathBuf,
     /// The entry in Windows' list of installed apps.
     pub key: String,
+    /// The part of the registry where Windows looks for apps that can open photos.
+    pub windows: String,
 }
 
 impl Places {
@@ -40,13 +45,13 @@ impl Places {
         let local = known_folder(&FOLDERID_LocalAppData)?;
         Some(Places {
             folder: local.join("Programs").join(FOLDER), desktop: known_folder(&FOLDERID_Desktop)?, start_menu: known_folder(&FOLDERID_Programs)?, data: local.join("GalleryPlus"),
-            key: r"Software\Microsoft\Windows\CurrentVersion\Uninstall\GalleryPlus".into(),
+            key: r"Software\Microsoft\Windows\CurrentVersion\Uninstall\GalleryPlus".into(), windows: WINDOWS.into(),
         })
     }
 
     /// All of it inside one folder, to try out a setup without changing anything else on the PC.
     pub fn inside(folder: &Path) -> Places {
-        Places { folder: folder.join("Programs").join(FOLDER), desktop: folder.join("Desktop"), start_menu: folder.join("Start menu"), data: folder.join("Data"), key: r"Software\GalleryPlus.Tests\try".into() }
+        Places { folder: folder.join("Programs").join(FOLDER), desktop: folder.join("Desktop"), start_menu: folder.join("Start menu"), data: folder.join("Data"), key: r"Software\GalleryPlus.Tests\try".into(), windows: r"Software\GalleryPlus.Tests\try windows".into() }
     }
 }
 
@@ -140,6 +145,7 @@ impl Installation {
             take_out(&home, || Ok(()))?;
         }
         self.register(version)?;
+        self.offer()?;
         progress(1.0);
         Ok(())
     }
@@ -177,6 +183,42 @@ impl Installation {
         ])?)
     }
 
+    fn photo_key(&self) -> String { format!(r"{}\Classes\{PHOTO}", self.places.windows) }
+    fn opens_with(&self) -> String { format!("\"{}\" \"%1\"", self.app().display()) }
+
+    /// Lets Windows offer the app for photos. Which app opens them stays as it is, because only the user can change that, in Windows' settings.
+    fn offer(&self) -> Result<()> {
+        let (windows, photo) = (&self.places.windows, self.photo_key());
+        let able = format!(r"{windows}\GalleryPlus\Capabilities");
+        registry::write(&photo, &[("", Value::Text("Photo"))])?;
+        registry::write(&format!(r"{photo}\DefaultIcon"), &[("", Value::Text(&format!("{},0", self.app().display())))])?;
+        registry::write(&format!(r"{photo}\shell\open\command"), &[("", Value::Text(&self.opens_with()))])?;
+        registry::write(&able, &[("ApplicationName", Value::Text("Gallery+")), ("ApplicationDescription", Value::Text(ABOUT)), ("ApplicationIcon", Value::Text(&format!("{},0", self.app().display())))])?;
+        let kinds: Vec<String> = kit::PHOTO_TYPES.iter().map(|kind| format!(".{kind}")).collect();
+        registry::write(&format!(r"{able}\FileAssociations"), &kinds.iter().map(|kind| (kind.as_str(), Value::Text(PHOTO))).collect::<Vec<_>>())?;
+        for kind in &kinds { registry::write(&format!(r"{windows}\Classes\{kind}\OpenWithProgids"), &[(PHOTO, Value::Text(""))])?; }
+        registry::write(&format!(r"{windows}\RegisteredApplications"), &[("Gallery+", Value::Text(&able))])?;
+        self.tell_windows();
+        Ok(())
+    }
+
+    /// Takes all of that back, unless it belongs to another copy of the app by now.
+    fn withdraw(&self) -> Result<()> {
+        let (windows, photo) = (&self.places.windows, self.photo_key());
+        if registry::text(&format!(r"{photo}\shell\open\command"), "").is_some_and(|command| command != self.opens_with()) { return Ok(()); }
+        registry::delete_value(&format!(r"{windows}\RegisteredApplications"), "Gallery+")?;
+        for kind in kit::PHOTO_TYPES { registry::delete_value(&format!(r"{windows}\Classes\.{kind}\OpenWithProgids"), PHOTO)?; }
+        registry::delete(&format!(r"{windows}\GalleryPlus"))?;
+        registry::delete(&photo)?;
+        self.tell_windows();
+        Ok(())
+    }
+
+    fn tell_windows(&self) {
+        // SAFETY: a plain call without pointers.
+        if self.places.windows == WINDOWS { unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None); } }
+    }
+
     /// Puts a shortcut on the desktop, or takes it away.
     pub fn show_on_desktop(&self, show: bool) -> Result<()> {
         if show { shortcut::create(&self.on_desktop(), &self.app(), ABOUT)?; } else if self.is_on_desktop() { discard(&self.on_desktop())?; }
@@ -190,6 +232,7 @@ impl Installation {
         take_out(&self.folder, || {
             for link in [self.in_start_menu(), self.on_desktop()] { if self.is_ours(&link) { discard(&link)?; } }
             if with_data { self.forget()?; }
+            self.withdraw()?;
             // Until here Windows still lists the app, so removing can be tried again if something went wrong.
             Ok(registry::delete(&self.places.key)?)
         })

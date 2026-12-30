@@ -23,7 +23,7 @@ Uygulamanın arayüzü İngilizcedir.
 - Fotoğraf ve videoları 90 derece sağa ya da sola **döndürür**, dosyaları değiştirmez
 - Taşır, kopyalar, yeniden adlandırır ve siler. JPEG ile RAW dosyası hep birlikte gider. Silinenler Geri Dönüşüm Kutusu'na düşer, Ctrl+Z taşımayı geri alır
 - Fotoğrafları ada ya da film simülasyonuna göre bulur, bütün ayarlarını gösterir: dinamik aralık, gren, beyaz dengesi, ton eğrisi ve diğerleri
-- Göz açıp kapayana kadar açılır. Rust ile yazılmış, 2 MB'tan küçük tek bir dosyadır
+- Göz açıp kapayana kadar açılır. Rust ile yazılmış, yaklaşık 2 MB'lık tek bir dosyadır
 
 ## Kurulum
 
@@ -38,6 +38,16 @@ Windows 11 yüklü bir bilgisayar gerekir. Windows 10'da da (2004 ve sonrası) �
 <img src="docs/setup.png" width="49%" alt="Kurulumun ilk sayfası; kurulacak klasör, masaüstü kısayolu kutusu ve kurma düğmesi"> <img src="docs/setup-done.png" width="49%" alt="Son sayfa ve uygulamayı açma düğmesi">
 
 Hepsi bu. Ayrıca indirmeniz ya da ayarlamanız gereken bir şey yok.
+
+### Bütün fotoğrafları Gallery+ ile açmak
+
+Dosya Gezgini'nde çift tıkladığınız fotoğraf Gallery+'da, büyük ve klasörünün geri kalanıyla birlikte açılabilir. Windows bu seçimi yalnızca size bırakır:
+
+1. Gallery+'da bir fotoğrafa sağ tıklayıp **Always open photos with Gallery+** seçeneğine basın. Windows'un ayarları açılır.
+   **Ayarlar > Uygulamalar > Varsayılan uygulamalar > Gallery+** yolunu da izleyebilirsiniz.
+2. **.jpg** gibi bir dosya türüne tıklayıp **Gallery+**'ı seçin. .png ve .heic gibi kullandığınız diğer türler için de aynısını yapın.
+
+Gallery+ zaten açıksa fotoğraf o pencerede açılır.
 
 ### Bilgisayarınız uyarı gösterirse
 
@@ -98,6 +108,8 @@ Albüm, yalnızca Gallery+'ta var olan bir klasördür. Hangi fotoğrafların bi
   ya da fotoğrafa çift tıklayın. Sürükleyerek çevreye bakın; yakınlaştırılmamışken sürüklemek bir sonrakine geçirir.
 - **Döndürmek:** Yuvarlak okları kullanın ya da sağa döndürmek için R'ye, sola döndürmek için Shift+R'ye basın. Uygulama bunu hatırlar. Dosyanın kendisi
   değişmediği için fotoğraf diğer programlarda eskisi gibi görünür.
+- **Tam ekran:** F11'e basın ya da dört köşeli düğmeyi kullanın. Fare durunca düğmeler kaybolur. Esc pencereye döner.
+- **Slayt gösterisi:** S'ye basın. Her fotoğraf dört saniye kalır, videolar sonuna kadar oynar. Boşluk tuşu gördüğünüz fotoğrafta durur.
 - **Ses:** Videonun altındaki çubuk sesi ayarlar, hoparlöre tıklamak sesi kapatıp açar.
 
 ![Ses ayarıyla birlikte bir video](docs/video.png)
@@ -111,6 +123,9 @@ Albüm, yalnızca Gallery+'ta var olan bir klasördür. Hangi fotoğrafların bi
 | F | Kalp ekler, kaldırır |
 | A | Albüme ekler |
 | R, Shift+R | Sağa, sola döndürür |
+| F11 | Tam ekrana geçer, geri döner |
+| S | Slayt gösterisini başlatır, durdurur |
+| +, -, 0 | Büyük görünümde yakınlaştırır, uzaklaştırır, fotoğrafın tamamını gösterir |
 | Boşluk | Seçer, seçimi kaldırır. Büyük görünümde videoyu oynatır |
 | Yukarı, Aşağı, M | Video açıkken sesi açar, kısar, kapatır |
 | Ctrl+A, Ctrl+tıklama, Shift+tıklama | Görünenlerin hepsini, bir tane daha ya da bir aralığı seçer |

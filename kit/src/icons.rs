@@ -2,7 +2,7 @@
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(u8)]
-pub enum Icon { Grid, Import, Folder, Left, Right, Close, Play, Pause, Heart, Up, Search, Pin, Drive, Picture, Desktop, OpenFolder, Film, Tick, TurnLeft, TurnRight, Sound, Quiet, Album, Plus }
+pub enum Icon { Grid, Import, Folder, Left, Right, Close, Play, Pause, Heart, Up, Search, Pin, Drive, Picture, Desktop, OpenFolder, Film, Tick, TurnLeft, TurnRight, Sound, Quiet, Album, Plus, Full, Small, Slides }
 
 impl Icon {
     pub(crate) fn path(self) -> &'static str {
@@ -30,6 +30,9 @@ impl Icon {
             Icon::Quiet => "M11,5L6.5,9H3A1,1 0 0 0 2,10V14A1,1 0 0 0 3,15H6.5L11,19Z M22,9L16,15 M16,9L22,15",
             Icon::Album => "M18,22H4A2,2 0 0 1 2,20V6 M22,13L20.7,11.7A2.41,2.41 0 0 0 17.3,11.7L11,18 M10,8A2,2 0 1 1 14,8A2,2 0 1 1 10,8Z M8,2H20A2,2 0 0 1 22,4V16A2,2 0 0 1 20,18H8A2,2 0 0 1 6,16V4A2,2 0 0 1 8,2Z",
             Icon::Plus => "M5,12H19 M12,5V19",
+            Icon::Full => "M8,3H5A2,2 0 0 0 3,5V8 M21,8V5A2,2 0 0 0 19,3H16 M3,16V19A2,2 0 0 0 5,21H8 M16,21H19A2,2 0 0 0 21,19V16",
+            Icon::Small => "M8,3V6A2,2 0 0 1 6,8H3 M21,8H18A2,2 0 0 1 16,6V3 M3,16H6A2,2 0 0 1 8,18V21 M16,21V18A2,2 0 0 1 18,16H21",
+            Icon::Slides => "M2,3H22 M21,3V14A2,2 0 0 1 19,16H5A2,2 0 0 1 3,14V3 M7,21L12,16L17,21",
             Icon::Tick => "M4.7,12.4L10,17.6L19.3,7",
         }
     }
@@ -74,7 +77,7 @@ mod tests {
 
     #[test]
     fn every_icon_can_be_read() {
-        for icon in [Icon::Grid, Icon::Import, Icon::Folder, Icon::Left, Icon::Right, Icon::Close, Icon::Play, Icon::Pause, Icon::Heart, Icon::Up, Icon::Search, Icon::Pin, Icon::Drive, Icon::Picture, Icon::Desktop, Icon::OpenFolder, Icon::Film, Icon::Tick, Icon::TurnLeft, Icon::TurnRight, Icon::Sound, Icon::Quiet, Icon::Album, Icon::Plus] {
+        for icon in [Icon::Grid, Icon::Import, Icon::Folder, Icon::Left, Icon::Right, Icon::Close, Icon::Play, Icon::Pause, Icon::Heart, Icon::Up, Icon::Search, Icon::Pin, Icon::Drive, Icon::Picture, Icon::Desktop, Icon::OpenFolder, Icon::Film, Icon::Tick, Icon::TurnLeft, Icon::TurnRight, Icon::Sound, Icon::Quiet, Icon::Album, Icon::Plus, Icon::Full, Icon::Small, Icon::Slides] {
             assert!(matches!(strokes(icon.path())[0], Stroke::Move(..)), "{icon:?} starts somewhere");
         }
         assert_eq!(strokes("M12,17V3 M6,11L12,17"), [Stroke::Move(12.0, 17.0), Stroke::Line(12.0, 3.0), Stroke::Move(6.0, 11.0), Stroke::Line(12.0, 17.0)]);

@@ -17,11 +17,12 @@ most at the top, and see the film simulation recipe of every Fujifilm photo.
 - **Pinned folders** at the top of the side bar
 - **Drag the lines** beside the side bar and the details to make them wider or narrower. A double click brings back the usual width
 - **Folders** stand above the photos, or among them on the day they were created. **Folders on top** switches between the two, and the app remembers it. A folder without a photo or video anywhere in it isn't shown there, only in the side bar
+- **Full screen** with nothing but the photo, and a **slideshow** that goes through the folder by itself. GIFs move
 - **Videos** play right in the app, with a volume control that remembers how loud you like it
 - **Turns** photos and videos by 90 degrees to the left or right, without changing the files
 - Moves, copies, renames and deletes, with a JPEG and its RAW file always together. Deleted files go to the Recycle Bin, and Ctrl+Z takes a move back
 - Finds photos by name or film simulation, and shows the full recipe: dynamic range, grain, white balance, tone curve and more
-- Starts in a fraction of a second. The app is a single file of under 2 MB, written in Rust
+- Starts in a fraction of a second. The app is a single file of about 2 MB, written in Rust
 
 ## Install
 
@@ -36,6 +37,16 @@ You need a PC with Windows 11. Windows 10 (version 2004 or later) should work to
 <img src="docs/setup.png" width="49%" alt="The first page of the setup, with the folder to install to, a box for a desktop shortcut and a button to install"> <img src="docs/setup-done.png" width="49%" alt="The last page, with a button to open the app">
 
 That's all. There is nothing else to download or set up.
+
+### Open every photo with Gallery+
+
+A double click on a photo in File Explorer can open it in Gallery+, large and with the rest of its folder around it. Windows only lets you decide that yourself:
+
+1. Right-click any photo in Gallery+ and choose **Always open photos with Gallery+**. Windows' settings open.
+   You can also go to **Settings > Apps > Default apps > Gallery+**.
+2. Click a kind of file, such as **.jpg**, and choose **Gallery+**. Do the same for the other kinds you use, such as .png or .heic.
+
+If Gallery+ is open already, the photo opens in that window.
 
 ### If your PC warns you
 
@@ -96,6 +107,8 @@ An album is a folder that only exists in Gallery+. It remembers which photos bel
   or double-click the photo to zoom in on that spot. Drag to look around, or to slide to the next one when you aren't zoomed in.
 - **Turn:** use the round arrows, or press R for right and Shift+R for left. The app remembers it. Other programs still show the photo as it was,
   because the file itself isn't changed.
+- **Full screen:** press F11, or use the button with the four corners. The buttons go away when the mouse is still. Esc goes back into the window.
+- **Slideshow:** press S. Every photo stays for four seconds, and videos play to their end. Space stays with the photo you see.
 - **Sound:** the slider beside the video sets how loud it is, and a click on the speaker switches the sound off and on.
 
 ![A video with its sound control](docs/video.png)
@@ -109,6 +122,9 @@ An album is a folder that only exists in Gallery+. It remembers which photos bel
 | F | Add or remove a heart |
 | A | Add to an album |
 | R, Shift+R | Turn right or left |
+| F11 | Full screen, and back |
+| S | Start or stop a slideshow |
+| +, -, 0 | Zoom in, zoom out, or show the whole photo in the large view |
 | Space | Select or unselect, or play a video in the large view |
 | Up, Down, M | Louder, quieter, or no sound while a video is open |
 | Ctrl+A, Ctrl+click, Shift+click | Select everything shown, one more, or a range |

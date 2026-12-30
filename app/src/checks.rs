@@ -269,6 +269,173 @@ fn a_folder_is_shown() {
 }
 
 #[test]
+fn windows_can_open_a_photo() {
+    let work = samples::scratch("opened");
+    let home = samples::trip(&work);
+    samples::put(&home, "Temples\\notes.txt", Some(b"words"), None);
+    let last = |work: &str| Data::open(Some(join(work, "data"))).unwrap().last_folder;
+    { let mut b = Bench::open(&work, &home, (1000, 700), 1.0); b.app.close(); }
+    assert_eq!(last(&work), Some(home.clone()));
+
+    // The photo is large at once, and the others of its folder are beside it.
+    let mut b = Bench::open(&work, &join(&home, "Temples\\DSCF2130.JPG"), (1440, 850), 1.0);
+    assert!(b.app.large.open && b.app.current_path().is_some_and(|path| path.ends_with("Temples\\DSCF2130.JPG")), "{:?}", b.app.current_path());
+    assert_eq!((b.app.title(), b.names().len()), ("Temples".into(), 6));
+    b.shot("opened");
+    b.tap(VK_RIGHT);
+    assert!(b.app.large.open && b.app.current_path().is_some_and(|path| path.ends_with("DSCF2129.JPG")), "{:?}", b.app.current_path());
+    b.tap(VK_ESCAPE);
+    assert!(!b.app.large.open && b.app.ask.is_none());
+    b.app.close();
+    assert_eq!(last(&work), Some(home.clone()), "looking at one photo doesn't change where the app begins");
+
+    // Another one opens in the window that is there, unless something would get lost.
+    { let mut b = Bench::open(&work, &home, (1440, 850), 1.0);
+      assert!(b.app.open_photo(&join(&home, "Temples\\DSCF2130.JPG")));
+      b.settle();
+      assert!(b.app.large.open && b.app.title() == "Temples" && b.app.current_path().is_some_and(|path| path.ends_with("DSCF2130.JPG")));
+      assert!(b.app.open_photo(&join(&home, "DSCF2143.JPG")));
+      b.settle();
+      assert!(b.app.large.open && b.app.current_path().is_some_and(|path| path.ends_with("DSCF2143.JPG")));
+      assert!(!b.app.open_photo(&join(&home, "gone.jpg")) && !b.app.open_photo(&join(&home, "Temples\\notes.txt")));
+      b.tap(VK_SPACE);
+      assert!(!b.app.open_photo(&join(&home, "Temples\\DSCF2130.JPG")), "ticked photos stay ticked");
+      b.app.close(); }
+    assert_eq!(last(&work), Some(home.clone()));
+
+    // Its RAW file stands for the photo. Whoever goes on to another folder from here is there again the next time.
+    let mut b = { drop(b); Bench::open(&work, &join(&home, "DSCF2143.RAF"), (1440, 850), 1.0) };
+    assert!(b.app.large.open && b.app.current_path().is_some_and(|path| path.ends_with("DSCF2143.JPG")));
+    b.tap(VK_ESCAPE);
+    b.app.open_folder(&join(&home, "Prints"), None);
+    b.settle();
+    assert!(!b.app.large.open);
+    b.app.close();
+    assert_eq!(last(&work), Some(join(&home, "Prints")));
+
+    // Anything else is nothing to show, so the app begins where it was.
+    for other in ["Temples\\notes.txt", "gone.jpg"] {
+        let b = Bench::open(&work, &join(&home, other), (1000, 700), 1.0);
+        assert!(!b.app.large.open && b.app.title() == "Prints", "{other}");
+    }
+    nothing_wrong(&work);
+}
+
+#[test]
+fn a_photo_can_fill_the_screen() {
+    let work = samples::scratch("full");
+    let home = samples::trip(&work);
+    let mut b = Bench::open(&work, &home, (1440, 850), 1.0);
+    // Nothing is chosen yet, so it begins with the first photo.
+    b.tap(VK_F11);
+    let first = b.app.chosen().unwrap();
+    assert!(b.app.full && b.app.large.open && matches!(b.app.tiles[..=b.app.folder_tiles].last(), Some(Tile::Photo(i)) if *i == first));
+    assert_eq!((b.app.large.stage.w, b.app.large.stage.h), (1440.0, 850.0), "all of the screen is for the photo");
+    let photo = b.app.picture_place().unwrap();
+    assert!(photo.h == 850.0 || photo.w == 1440.0, "{photo:?}");
+    assert!(b.app.zone(&Act::Search).is_none() && b.app.zone(&Act::InfoHeart).is_none() && b.app.zone(&Act::Scope(Scope::Favorites)).is_none());
+    b.shot("full");
+
+    // The buttons go away after a while, and come back with the mouse.
+    b.wait("the buttons to go", |app| app.quiet);
+    b.settle();
+    assert!(b.app.zone(&Act::Next).is_none() && b.app.zone(&Act::Full).is_none());
+    b.shot("full-quiet");
+    b.tap(VK_RIGHT);
+    assert!(b.app.quiet && b.app.chosen() != Some(first), "the keyboard doesn't bring them back");
+    b.app.mouse_move(700.0, 400.0, None);
+    b.settle();
+    assert!(!b.app.quiet);
+    b.click(&Act::Previous);
+    assert_eq!(b.app.chosen(), Some(first));
+    // Beside the photo is still the photo's screen.
+    b.app.mouse_move(200.0, 840.0, None);
+    b.app.mouse_down(200.0, 840.0, Button::Left, 1, Held::default(), None);
+    b.app.mouse_up(200.0, 840.0, Button::Left);
+    b.settle();
+    assert!(b.app.full && b.app.large.open);
+
+    // Closer and back with the keyboard, too.
+    b.tap(VK_ADD);
+    assert!(b.app.large.size > 1.2);
+    b.tap(VK_0);
+    assert_eq!(b.app.large.size, 1.0);
+
+    b.tap(VK_ESCAPE);
+    assert!(!b.app.full && b.app.large.open && b.app.zone(&Act::Scope(Scope::Favorites)).is_some(), "Esc goes back into the window first");
+    b.shot("full-left");
+    b.click(&Act::Full);
+    assert!(b.app.full);
+    b.click(&Act::CloseLarge);
+    assert!(!b.app.full && !b.app.large.open && !b.app.quiet);
+    nothing_wrong(&work);
+}
+
+#[test]
+fn photos_follow_each_other_by_themselves() {
+    let work = samples::scratch("slides");
+    let home = samples::trip(&work);
+    let mut b = Bench::open(&work, &join(&home, "Temples"), (1440, 850), 1.0);
+    let last = b.app.tiles.iter().rev().find_map(|tile| if let Tile::Photo(i) = tile { Some(*i) } else { None }).unwrap();
+    let first = b.app.tiles.iter().find_map(|tile| if let Tile::Photo(i) = tile { Some(*i) } else { None }).unwrap();
+    b.app.choose(Tile::Photo(first), true);
+    b.tap(VK_S);
+    assert!(b.app.slides && b.app.full && b.app.chosen() == Some(first));
+    b.shot("slides");
+    b.wait("the next photo", |app| app.chosen() != Some(first));
+    b.settle();
+    // From the last one it goes on with the first.
+    b.app.choose(Tile::Photo(last), true);
+    b.app.next_slide();
+    b.settle();
+    assert!(b.app.chosen() == Some(first) && b.app.slides && b.app.is_set(crate::app::Timer::Slides));
+    // Whoever looks closer isn't disturbed.
+    b.tap(VK_ADD);
+    b.app.next_slide();
+    assert_eq!(b.app.chosen(), Some(first));
+    b.tap(VK_SPACE);
+    assert!(!b.app.slides && b.app.full && !b.app.is_set(crate::app::Timer::Slides) && !b.app.photos[first].selected, "Space stays with this photo");
+    b.tap(VK_S);
+    b.tap(VK_ESCAPE);
+    assert!(!b.app.slides && !b.app.full && b.app.large.open);
+    nothing_wrong(&work);
+}
+
+#[test]
+fn a_gif_moves() {
+    let work = samples::scratch("moving");
+    let home = samples::trip(&work);
+    samples::put(&home, "Moving\\one.gif", Some(samples::MOVING), None);
+    let mut b = Bench::open(&work, &join(&home, "Moving"), (1440, 850), 1.0);
+    let photo = b.photo("one");
+    b.app.choose(Tile::Photo(photo), true);
+    b.app.show_large();
+    b.settle();
+    assert_eq!(b.app.photos[photo].size, Some((8, 4)));
+    // The middle of what is shown, point by point.
+    let look = |b: &mut Bench, column: u32, line: u32| {
+        let (place, screen) = (b.app.picture_place().unwrap(), b.canvas.copy().unwrap());
+        let (x, y) = ((place.x + (column as f32 + 0.5) * place.w / 8.0) as usize, (place.y + (line as f32 + 0.5) * place.h / 4.0) as usize);
+        let at = (y * screen.w as usize + x) * 4;
+        <[u8; 3]>::try_from(&screen.data[at..at + 3]).unwrap()
+    };
+    let mut seen = Vec::new();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(900) {
+        b.step();
+        let now = [look(&mut b, 2, 1), look(&mut b, 7, 3)];
+        if seen.last() != Some(&now) { seen.push(now); }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (red, green, blue) = ([0, 0, 255], [0, 255, 0], [255, 0, 0]);
+    let round = [[red, red], [green, red], [red, blue]];
+    assert!(seen.len() >= 6 && seen.iter().zip(round.iter().cycle()).all(|(one, other)| one == other) || seen.len() >= 6 && seen.iter().zip(round.iter().cycle().skip(1)).all(|(one, other)| one == other), "{seen:?}");
+    b.tap(VK_ESCAPE);
+    assert!(!b.app.large.open);
+    nothing_wrong(&work);
+}
+
+#[test]
 fn the_lines_between_can_be_dragged() {
     let work = samples::scratch("widths");
     let home = samples::trip(&work);

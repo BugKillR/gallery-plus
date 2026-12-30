@@ -39,6 +39,12 @@ pub fn write(key: &str, values: &[(&str, Value)]) -> io::Result<()> {
     }
 }
 
+/// Takes a single value away. It may be gone already.
+pub fn delete_value(key: &str, name: &str) -> io::Result<()> {
+    let result = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(key), &HSTRING::from(name)) };
+    if result == ERROR_FILE_NOT_FOUND { Ok(()) } else { done(result) }
+}
+
 /// Takes the key away with everything in it. It may be gone already.
 pub fn delete(key: &str) -> io::Result<()> {
     let result = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(key)) };

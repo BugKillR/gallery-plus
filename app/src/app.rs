@@ -55,7 +55,7 @@ pub enum Act {
     Sheet, Tile(Tile), Tick(usize), Love(usize), Select(usize), Unselect(usize),
     Favorite, AddToAlbum, TakeOut, Clear, MoveTo, CopyTo, Delete, ProgressButton, Undo,
     InfoPicture, InfoHeart, InfoTurn(u8), ViewLarge, CopyRecipe, Reveal,
-    Stage, Previous, Next, CloseLarge, LargeHeart, Turn(u8), LargeSelect, Play, FilmBar, FilmButton, Seek, Mute, Volume,
+    Stage, Previous, Next, CloseLarge, Full, Slides, LargeHeart, Turn(u8), LargeSelect, Play, FilmBar, FilmButton, Seek, Mute, Volume,
     Update, AskPage, AskMain, AskSide, AskField, MenuPage, Menu(usize), Thumb(Pane), Track(Pane), Pane(Pane), Edge(Edge),
 }
 
@@ -174,10 +174,13 @@ impl Ask { pub fn progress(&self) -> String { self.part.map(|part| format!("Down
 
 /// What has to wait until the window has finished what it is doing, because it takes over for a while.
 #[derive(Debug, PartialEq)]
-pub enum AfterEvent { ChooseFolder, SendTo { shots: Vec<Vec<String>>, moving: bool }, Drag { paths: Vec<String>, may_move: bool }, Open(String), Update(String) }
+pub enum AfterEvent { ChooseFolder, SendTo { shots: Vec<Vec<String>>, moving: bool }, Drag { paths: Vec<String>, may_move: bool }, Open(String), Update(String), ChooseApp }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Timer { Search, Watch, Preload, Sharpen, Blink, Tip, Hold }
+pub enum Timer { Search, Watch, Preload, Sharpen, Blink, Tip, Hold, Slides, Rest, Tape }
+
+/// Whether this is a photo or a video that is there.
+pub fn is_photo(path: &str) -> bool { media::kind_of(name_of(path)) != Kind::None && media::is_file(path) }
 
 /// A value on its way to another one. Fast at first, then gentle.
 #[derive(Clone, Copy)]
@@ -288,6 +291,14 @@ pub struct App {
     pub pops: Vec<(Act, Instant)>,
     pub highlight: Glide,
     pub scrolls: [Scroll; 4],
+    /// The photo that Windows was asked to open, until it is on screen, and the folder it is in.
+    opened: Option<String>,
+    visited: Option<String>,
+    /// Only the photo is shown, on the whole screen, and the mouse was still for so long that not even the buttons are.
+    pub full: bool,
+    pub quiet: bool,
+    /// One photo follows the other by itself.
+    pub slides: bool,
     pub narrow: bool,
     /// How wide the window is.
     pub wide: f32,
@@ -305,17 +316,41 @@ impl App {
             current: None, reveal: None, fresh: Vec::new(), info_small: Default::default(), hearts,
             job: None, job_count: (0, false), bar: Bar::Choose, undo: Undo::Nothing, ask: None, update: None, fetching: None, source: Source::default(), copied: None, recycle: Arc::new(|paths, owner| crate::shell::recycle(paths, owner)),
             zones: Vec::new(), mouse: None, hot: None, down: None, grab: None, focus: Focus::Sheet, menu: None, auto: None, target: None, tip: None, blink: true, pops: Vec::new(),
-            highlight: Glide::at(0.0), scrolls: Default::default(), narrow: false, wide: 0.0,
+            highlight: Glide::at(0.0), scrolls: Default::default(), opened: None, visited: None, full: false, quiet: false, slides: false, narrow: false, wide: 0.0,
         }
     }
 
     /// Opens the folder asked for, otherwise the one from last time, otherwise the pictures.
-    pub fn start(&mut self, folder: Option<String>) {
+    /// Begins with a folder, or with a photo that Windows was asked to open.
+    pub fn start(&mut self, place: Option<String>) {
         self.read_roots();
+        if place.as_deref().is_some_and(|photo| self.open_photo(photo)) { return; }
         let known = |id| kit::system::known_folder(id).map(|path| path.to_string_lossy().into_owned());
-        let choices = [folder, self.data.last_folder.clone(), known(&FOLDERID_Pictures), known(&FOLDERID_Profile)];
+        let choices = [place, self.data.last_folder.clone(), known(&FOLDERID_Pictures), known(&FOLDERID_Profile)];
         let folder = choices.into_iter().flatten().find(|choice| media::is_folder(choice)).unwrap_or("C:\\".into());
         self.open_folder(&folder, None);
+    }
+
+    /// Shows a photo that Windows was asked to open, as if it had been opened from its folder here.
+    /// False if it isn't one, or if somebody is in the middle of something.
+    pub fn open_photo(&mut self, photo: &str) -> bool {
+        let Some(folder) = parent(photo).filter(|_| is_photo(photo)) else { return false };
+        if self.ask.is_some() || self.job.is_some() || self.photos.iter().any(|photo| photo.selected) { return false; }
+        self.remember_folder();
+        self.close_menu();
+        self.close_large();
+        self.open_folder(folder, Some(photo.to_owned()));
+        (self.opened, self.visited) = (Some(photo.to_owned()), Some(self.folder.clone()));
+        true
+    }
+
+    /// The app only runs because Windows was asked to open a photo.
+    pub fn is_visit(&self) -> bool { self.visited.is_some() }
+
+    /// Looking at a single photo doesn't change where the app begins the next time.
+    fn remember_folder(&mut self) {
+        let only_visited = self.visited.as_deref().is_some_and(|visited| is_same(visited, &self.folder));
+        if !self.folder.is_empty() && !only_visited { self.data.last_folder = Some(self.folder.clone()); self.data.save_settings(); }
     }
 
     pub fn id(&mut self) -> u32 { self.ids += 1; self.ids }
@@ -344,7 +379,9 @@ impl App {
                 Timer::Sharpen => self.sharpen(),
                 Timer::Blink => { self.blink = !self.blink; if matches!(self.focus, Focus::Search | Focus::Ask) { self.set(Timer::Blink, 530); } }
                 Timer::Tip => self.show_tip(),
-                Timer::Hold => {}
+                Timer::Slides => self.next_slide(),
+                Timer::Rest => self.rest(),
+                Timer::Hold | Timer::Tape => {}
             }
             self.dirty = true;
         }
@@ -412,6 +449,7 @@ impl App {
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Default::default();
         self.visit += 1;
+        self.opened = None;
         (self.folder, self.scope, self.listed, self.missing, self.trouble) = (to.folder, to.scope, false, 0, None);
         self.folders.clear();
         self.photos.clear();
@@ -559,7 +597,11 @@ impl App {
         self.current = None;
         self.filter(true);
         let at = self.at.take().or(was.clone());
-        let next = at.as_deref().and_then(|at| self.tiles.iter().copied().find(|&tile| is_same(self.path_of(tile), at)));
+        let next = at.as_deref().and_then(|at| self.tiles.iter().copied().find(|&tile| match tile {
+            // The RAW file of a photo stands for the photo, too.
+            Tile::Photo(i) => self.photos[i].files.iter().any(|file| is_same(&file.path, at)),
+            Tile::Folder(_) => is_same(self.path_of(tile), at),
+        }));
         let next = next.or_else(|| self.tiles.get(place?.min(self.tiles.len().checked_sub(1)?)).copied());
         match next.or_else(|| self.first_tile()) {
             None => self.leave(),
@@ -568,6 +610,10 @@ impl App {
             Some(next) => { self.current = None; self.choose(next, !first || at.is_some()); }
         }
         if self.large.open && !matches!(self.current, Some(Tile::Photo(_))) { self.close_large(); }
+        if let Some(opened) = self.opened.take() {
+            if self.chosen().is_some_and(|i| self.photos[i].files.iter().any(|file| is_same(&file.path, &opened))) { self.show_large(); }
+            else { self.finish(format!("{} can't be shown, because it is hidden.", name_of(&opened)), false); }
+        }
         let known: Vec<_> = self.photos.iter().filter(|photo| photo.info.is_none() && !photo.looked).take(5000).map(|photo| (photo.id, photo.main().clone())).collect();
         self.desk.later(known.into_iter());
     }
@@ -781,7 +827,7 @@ impl App {
         self.dirty = true;
         let Tile::Photo(_) = tile else { if self.large.open { self.close_large(); } return };
         if !self.large.open { self.set(Timer::Preload, 200); return; }
-        if changed { self.slide(step, leaving); self.find_film(); }
+        if changed { self.slide(step, leaving); self.find_film(); if self.slides { self.set(Timer::Slides, crate::large::SLIDE); } }
         self.want_large();
     }
 
@@ -977,7 +1023,7 @@ impl App {
         self.close_film();
         self.cancel.store(true, Ordering::Relaxed);
         self.watch = None;
-        if !self.folder.is_empty() { self.data.last_folder = Some(self.folder.clone()); self.data.save_settings(); }
+        self.remember_folder();
         true
     }
 

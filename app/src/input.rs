@@ -49,6 +49,8 @@ pub enum Command {
     AddToAlbum, PutInto(u64, bool),
     /// Without that, only what is ticked is put into it.
     NewAlbum(Option<bool>),
+    /// Full screen, a slideshow, and which program Windows opens photos with.
+    Full, Slides, ChooseApp,
     TakeOut, OpenAlbum(u64), RenameAlbum(u64), DeleteAlbum(u64),
 }
 
@@ -98,13 +100,14 @@ impl App {
         if let (Some(act), Some(at), None) = (&self.hot, self.mouse, &self.menu) { self.tip = Some((act.clone(), at)); }
     }
 
-    fn hide_tip(&mut self) { self.cancel(Timer::Tip); if self.tip.take().is_some() { self.dirty = true; } }
+    pub fn hide_tip(&mut self) { self.cancel(Timer::Tip); if self.tip.take().is_some() { self.dirty = true; } }
 
     // ---- Mouse ----
 
     pub fn mouse_move(&mut self, x: f32, y: f32, canvas: Option<&Canvas>) {
         if self.mouse == Some((x, y)) { return; }
         self.mouse = Some((x, y));
+        if self.full { self.stir(); }
         match self.grab.clone() {
             Some(Grab::Tile(photo, from)) => {
                 if (x - from.0).abs() < least() && (y - from.1).abs() < least() { return; }
@@ -417,6 +420,8 @@ impl App {
             Act::Previous => self.step(-1),
             Act::Next => self.step(1),
             Act::CloseLarge => self.close_large(),
+            Act::Full => self.set_full(!self.full),
+            Act::Slides => if self.slides { self.stop_slides() } else { self.start_slides() },
             Act::LargeSelect => if let Some(photo) = self.chosen() { self.toggle(photo); }
             Act::Play | Act::FilmButton => self.play_or_pause(),
             Act::Mute => self.mute(),
@@ -449,6 +454,9 @@ impl App {
             Command::OpenOutside => if let Some(photo) = self.chosen() { let path = self.photos[photo].path().to_owned(); self.after.push(AfterEvent::Open(path)); }
             Command::Reveal => if let Some(path) = self.current_path() { crate::shell::reveal(path); }
             Command::Delete => self.ask_delete(menu),
+            Command::Full => self.set_full(!self.full),
+            Command::Slides => if self.slides { self.stop_slides() } else { self.start_slides() },
+            Command::ChooseApp => self.after.push(AfterEvent::ChooseApp),
             Command::OpenNode(id) => self.open_node(id),
             Command::Pin(folder) => self.toggle_pin(&folder),
             Command::RevealFolder(folder) => self.after.push(AfterEvent::Open(folder)),
@@ -489,6 +497,7 @@ impl App {
                 let all = photos.iter().all(|&i| self.photos[i].favorite);
                 let mut items = vec![
                     if self.large.open { item("Close preview", "Esc", Command::View) } else { item("View large", "Enter", Command::View) },
+                    item(if self.full { "Leave full screen" } else { "Full screen" }, "F11", Command::Full), item(if self.slides { "Stop the slideshow" } else { "Slideshow" }, "S", Command::Slides), line(),
                     item(if all { "Remove from favorites" } else { "Add to favorites" }, "F", Command::Favorite), item("Add to album", "A", Command::AddToAlbum)];
                 if in_album { items.push(item("Remove from album", "Del", Command::TakeOut)); }
                 items.extend([line(),
@@ -496,7 +505,9 @@ impl App {
                     item("Cut", "Ctrl+X", Command::Cut), item("Copy", "Ctrl+C", Command::Copy), item("Move to", "", Command::MoveTo), item("Copy to", "", Command::CopyTo), line(),
                     item("Rename", "F2", Command::Rename), item("Copy path", "Ctrl+Shift+C", Command::CopyPath)]);
                 if self.scope != Scope::Folder { items.push(item("Go to its folder", "", Command::GoToFolder)); }
-                items.extend([when(photos.len() == 1, item("Open with Windows", "", Command::OpenOutside)), item("Show in File Explorer", "", Command::Reveal), line(),
+                items.push(when(photos.len() == 1, item("Open with Windows", "", Command::OpenOutside)));
+                if crate::update::is_installed() { items.push(item("Always open photos with Gallery+", "", Command::ChooseApp)); }
+                items.extend([item("Show in File Explorer", "", Command::Reveal), line(),
                     if in_album { item(if photos.len() == 1 { "Delete the photo" } else { "Delete the photos" }, "", Command::Delete) } else { item("Delete", "Del", Command::Delete) }]);
                 items
             }
@@ -576,11 +587,13 @@ impl App {
             }
             return true;
         }
-        if key == VK_TAB && !ctrl && !alt { self.move_focus(if shift { -1 } else { 1 }); return true; }
+        if key == VK_TAB && !ctrl && !alt { if self.quiet { self.stir(); return true; } self.move_focus(if shift { -1 } else { 1 }); return true; }
         if let Focus::Zone(act) = self.focus.clone() && matches!(key, VK_RETURN | VK_SPACE) && !ctrl && !alt { self.run(act); if self.menu.is_some() { self.menu_step(1); } return true; }
         if self.ask.is_some() { return self.ask_key(key, ctrl, shift); }
+        if key == VK_F11 { self.set_full(!self.full); return true; }
         if self.focus == Focus::Search && !alt { return self.search_key(key, ctrl, shift); }
         match key {
+            VK_ESCAPE if self.full => self.set_full(false),
             VK_ESCAPE if self.large.open => self.close_large(),
             VK_F5 => self.reload(),
             VK_F if ctrl && !shift => { self.close_large(); self.run(Act::Search); }
@@ -621,6 +634,11 @@ impl App {
             VK_F => self.favorite_targets(false),
             VK_A => { self.command(Command::AddToAlbum, false); if self.menu.is_some() { self.menu_step(1); } }
             VK_R => { let photos = self.targets(false); self.turn(&photos, if shift { 3 } else { 1 }); }
+            VK_S => self.command(Command::Slides, false),
+            VK_OEM_PLUS | VK_ADD if large => { let middle = self.large.stage.center(); self.wheel_large(middle, 1.0); }
+            VK_OEM_MINUS | VK_SUBTRACT if large => { let middle = self.large.stage.center(); self.wheel_large(middle, -1.0); }
+            VK_0 | VK_NUMPAD0 if large => self.unzoom(true),
+            VK_SPACE if self.slides => { self.stop_slides(); if self.large.is_playing() { self.play_or_pause(); } }
             VK_M if large && self.large.film_path.is_some() => self.mute(),
             VK_F2 => self.ask_rename(),
             // In an album, the files are only deleted with the menu.

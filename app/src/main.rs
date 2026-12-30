@@ -37,8 +37,11 @@ fn main() {
     };
     let folder = data.folder.clone();
     std::panic::set_hook(Box::new(move |about| data::log(&folder, &format!("{about}\n{}", std::backtrace::Backtrace::force_capture()))));
-    // A folder dropped on the program's icon arrives as the only word.
-    let start = option("--folder").or_else(|| words.first().filter(|only| words.len() == 1 && media::is_folder(only)).cloned());
+    // A photo that Windows opens with the app, or a folder dropped on its icon, arrives as the only word that belongs to no option.
+    let loose: Vec<&String> = words.iter().enumerate().filter(|(at, word)| !word.starts_with("--") && (*at == 0 || !words[at - 1].starts_with("--"))).map(|(_, word)| word).collect();
+    let start = option("--folder").or_else(|| loose.first().filter(|only| loose.len() == 1 && media::exists(only)).map(|only| only.to_string()));
+    // Photos open in the window that is there already, one after the other.
+    if start.as_deref().is_some_and(|photo| app::is_photo(photo) && window::hand_over(&data.folder, photo)) { return; }
     let folder = data.folder.clone();
     if let Err(error) = window::run(data, start) {
         data::log(&folder, &format!("Starting failed: {} {}", error.code(), error.message()));

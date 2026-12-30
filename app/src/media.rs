@@ -69,7 +69,6 @@ pub fn root(path: &str) -> String { Path::new(path).ancestors().last().and_then(
 pub fn same_drive(one: &str, other: &str) -> bool { is_same(&root(one), &root(other)) }
 
 pub fn is_folder(path: &str) -> bool { Path::new(path).is_dir() }
-#[cfg(test)]
 pub fn is_file(path: &str) -> bool { Path::new(path).is_file() }
 pub fn exists(path: &str) -> bool { std::fs::symlink_metadata(path).is_ok() }
 
@@ -360,6 +359,11 @@ mod tests {
             let of = |what| holds.iter().filter(|&&one| one == what).count();
             println!("{} folders: {} with photos, {} without, {} unclear; listed in {listed:?}, looked into in {:?}", holds.len(), of(Some(true)), of(Some(false)), of(None), start.elapsed() - listed);
         }
+    }
+
+    #[test]
+    fn windows_may_open_these() {
+        for kind in kit::PHOTO_TYPES { assert!(!matches!(kind_of(&format!("one.{kind}")), Kind::None | Kind::Video), "{kind}"); }
     }
 
     #[test]

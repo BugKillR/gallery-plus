@@ -138,6 +138,22 @@ pub fn open(path: &str) -> bool {
     unsafe { ShellExecuteW(None, w!("open"), &wide(path), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL).0 as usize > 32 }
 }
 
+/// Whether Windows opens this kind of file with the program that is running.
+pub fn opens_with_us(path: &str) -> bool {
+    let Some(kind) = std::path::Path::new(path).extension().and_then(|kind| kind.to_str()) else { return false };
+    let (mut app, mut length) = ([0u16; 1024], 1024);
+    // SAFETY: the texts outlive the call, and the length is that of the buffer.
+    let found = unsafe { AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_EXECUTABLE, &wide(&format!(".{kind}")), PCWSTR::null(), Some(crate::windows::core::PWSTR(app.as_mut_ptr())), &mut length) };
+    let app = String::from_utf16_lossy(&app[..(length as usize).saturating_sub(1).min(app.len())]);
+    found.is_ok() && std::env::current_exe().is_ok_and(|own| own.to_string_lossy().eq_ignore_ascii_case(&app))
+}
+
+/// Lets the user choose which program opens a file.
+pub fn open_with(path: &str) -> bool {
+    // SAFETY: as above.
+    unsafe { ShellExecuteW(None, w!("openas"), &wide(path), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL).0 as usize > 32 }
+}
+
 /// Lets the user choose a folder. None if they changed their mind.
 pub fn choose_folder(owner: HWND, title: &str, start: Option<&str>) -> Option<String> {
     // SAFETY: plain calls on live objects. The text is given back after it was copied.

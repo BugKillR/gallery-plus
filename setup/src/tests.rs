@@ -1,6 +1,6 @@
 //! The checks. They work in folders of their own and with a registry key nobody else uses, and never show a window.
 
-use crate::installation::{APP, Installation, LEFTOVER, LIST, Places, REMOVER, SHORTCUT, Trouble, copy_for};
+use crate::installation::{APP, Installation, LEFTOVER, LIST, PHOTO, Places, REMOVER, SHORTCUT, Trouble, copy_for};
 use crate::page::{Act, Page, SIZE, Wish, short};
 use crate::window::{Screen, hidden, look};
 use crate::{File, registry, shortcut};
@@ -36,8 +36,8 @@ impl Pc {
         // People's folders have names in every language.
         let root = std::env::var_os("GALLERY_SCRATCH").map_or_else(std::env::temp_dir, PathBuf::from).join(format!("gallery-setup {name} ışık 写真"));
         let _ = fs::remove_dir_all(&root);
-        let places = Places { folder: root.join("Programs\\Gallery+"), desktop: root.join("Desktop"), start_menu: root.join("Start"), data: root.join("Data"), key: format!(r"Software\GalleryPlus.Tests\{name}") };
-        let _ = registry::delete(&places.key);
+        let places = Places { folder: root.join("Programs\\Gallery+"), desktop: root.join("Desktop"), start_menu: root.join("Start"), data: root.join("Data"), key: format!(r"Software\GalleryPlus.Tests\{name}"), windows: format!(r"Software\GalleryPlus.Tests\{name} windows") };
+        for key in [&places.key, &places.windows] { let _ = registry::delete(key); }
         for folder in [&places.desktop, &places.data.join("backup"), &places.data.join("albums\\backup")] { fs::create_dir_all(folder).unwrap(); }
         for file in ["favorites.json", "favorites.json.bak", "turns.json", "pins.json", "settings.json", "log.txt", "backup\\favorites-2026-12-30.json", "albums\\639.json", "albums\\639.json.bak", "albums\\order.json", "albums\\backup\\639-2026-12-30.json", "favorites.json.damaged-639", "mine.txt", "favorites.txt"] {
             fs::write(places.data.join(file), if file.starts_with("favorites.json") { FAVORITES } else { file }).unwrap();
@@ -48,6 +48,8 @@ impl Pc {
     fn on_desktop(&self) -> PathBuf { self.places.desktop.join(SHORTCUT) }
     fn in_start_menu(&self) -> PathBuf { self.places.start_menu.join(SHORTCUT) }
     fn files(&self) -> String { files(&self.places.folder) }
+    /// What Windows is told about photos.
+    fn told(&self, key: &str, name: &str) -> Option<String> { registry::text(&format!(r"{}\{key}", self.places.windows), name) }
     fn entry(&self, name: &str) -> Option<String> { registry::text(&self.places.key, name) }
     /// Every file of the app's own folder, with what is in it and when it was written.
     fn data(&self) -> Vec<(PathBuf, Vec<u8>, std::time::SystemTime)> {
@@ -58,7 +60,7 @@ impl Pc {
     }
 }
 
-impl Drop for Pc { fn drop(&mut self) { let _ = registry::delete(&self.places.key); if !std::thread::panicking() { let _ = fs::remove_dir_all(&self.root); } } }
+impl Drop for Pc { fn drop(&mut self) { for key in [&self.places.key, &self.places.windows] { let _ = registry::delete(key); } if !std::thread::panicking() { let _ = fs::remove_dir_all(&self.root); } } }
 
 fn files(folder: &Path) -> String {
     let Ok(all) = fs::read_dir(folder) else { return "none".into() };
@@ -118,6 +120,33 @@ fn installs_updates_and_removes() {
     assert!(pc.places.data.join("mine.txt").exists(), "a list that names files elsewhere is not followed");
     assert!(!pc.in_start_menu().exists() && pc.on_desktop().exists(), "it is gone from the Start menu, but a shortcut to something else stays");
     assert_eq!((setup.installed(), pc.entry("DisplayName")), (None, None), "Windows doesn't list it any more");
+}
+
+#[test]
+fn windows_can_open_photos_with_it() {
+    let pc = Pc::new("photos");
+    let command = format!(r"Classes\{PHOTO}\shell\open\command");
+    // Another app is there already, and stays.
+    registry::write(&format!(r"{}\Classes\.jpg\OpenWithProgids", pc.places.windows), &[("Other.Photo", registry::Value::Text(""))]).unwrap();
+    registry::write(&format!(r"{}\RegisteredApplications", pc.places.windows), &[("Other", registry::Value::Text("there"))]).unwrap();
+    let mut setup = pc.setup();
+    setup.install(FIRST, "1.0.0", &|_| {}).unwrap();
+    assert_eq!(pc.told(&command, ""), Some(format!("\"{}\" \"%1\"", pc.places.folder.join(APP).display())));
+    let able = pc.told("RegisteredApplications", "Gallery+").unwrap();
+    assert_eq!(registry::text(&able, "ApplicationName").as_deref(), Some("Gallery+"), "Windows' settings find it by name");
+    for kind in [".jpg", ".heic", ".png", ".gif", ".raf"] {
+        assert_eq!(registry::text(&format!(r"{able}\FileAssociations"), kind).as_deref(), Some(PHOTO), "{kind}");
+        assert_eq!(pc.told(&format!(r"Classes\{kind}\OpenWithProgids"), PHOTO).as_deref(), Some(""), "{kind}");
+        assert_eq!(pc.told(&format!(r"Classes\{kind}"), ""), None, "it is only offered, the user decides");
+    }
+    assert_eq!(registry::text(&format!(r"{able}\FileAssociations"), ".mp4"), None);
+
+    setup.choose(&pc.root.join("Elsewhere")).unwrap();
+    setup.install(SECOND, "2.0.0", &|_| {}).unwrap();
+    assert_eq!(pc.told(&command, ""), Some(format!("\"{}\" \"%1\"", pc.root.join("Elsewhere\\Gallery+").join(APP).display())), "it moves along with the app");
+    setup.remove(false).unwrap();
+    assert_eq!((pc.told(&command, ""), registry::text(&able, "ApplicationName"), pc.told("RegisteredApplications", "Gallery+"), pc.told(r"Classes\.jpg\OpenWithProgids", PHOTO)), (None, None, None, None), "nothing of it is left");
+    assert_eq!((pc.told("RegisteredApplications", "Other").as_deref(), pc.told(r"Classes\.jpg\OpenWithProgids", "Other.Photo").as_deref()), (Some("there"), Some("")), "and other apps keep theirs");
 }
 
 #[test]

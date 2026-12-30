@@ -29,8 +29,9 @@ pub enum Shape {
 struct Original { data: Vec<u8>, start: usize, length: usize, orientation: u8 }
 
 /// A photo ready to be shown, with what is known about it. The size is that of the photo itself.
+/// If it moves, the frames are all of its pictures, and how many milliseconds each of them stays.
 #[derive(Clone, Default)]
-pub struct Loaded { pub picture: Option<Pixels>, pub info: Option<Info>, pub size: (u32, u32) }
+pub struct Loaded { pub picture: Option<Pixels>, pub info: Option<Info>, pub size: (u32, u32), pub frames: Vec<(Pixels, u32)> }
 
 fn factory() -> Result<IWICImagingFactory> {
     thread_local!(static FACTORY: RefCell<Option<IWICImagingFactory>> = const { RefCell::new(None) });
@@ -105,6 +106,76 @@ impl Original {
         let small = if self.data[self.start..].starts_with(&[0xFF, 0xD8]) { points(&scaled(&source, size)?)? } else { shrink(points(&source)?, size)? };
         Ok((crop(turned(small, self.orientation), shape), real))
     }
+}
+
+/// One of the pictures of a GIF: where it goes, how long it stays in hundredths of a second, and what becomes of it afterwards.
+struct Part { left: usize, top: usize, w: usize, h: usize, pause: u32, after: u8 }
+
+/// The size of a GIF, and what it says about its pictures. None if it isn't one.
+fn parts(data: &[u8]) -> Option<((usize, usize), Vec<Part>)> {
+    if !data.starts_with(b"GIF8") { return None; }
+    let number = |at: usize| data.get(at..at + 2).map(|two| u16::from_le_bytes([two[0], two[1]]) as usize);
+    let colors = |flags: u8| if flags & 0x80 != 0 { 3 << ((flags & 7) + 1) } else { 0usize };
+    let behind = |mut at: usize| loop { let length = *data.get(at)? as usize; at += 1 + length; if length == 0 { return Some(at); } };
+    let (mut at, mut all, mut pause, mut after) = (13 + colors(*data.get(10)?), Vec::new(), 0, 0);
+    while let Some(&kind) = data.get(at) {
+        let next = match kind {
+            0x21 => {
+                if data.get(at + 1) == Some(&0xF9) { (after, pause) = (*data.get(at + 3)? >> 2 & 7, number(at + 4)? as u32); }
+                behind(at + 2)
+            }
+            0x2C => {
+                all.push(Part { left: number(at + 1)?, top: number(at + 3)?, w: number(at + 5)?, h: number(at + 7)?, pause, after });
+                (pause, after) = (0, 0);
+                behind(at + 11 + colors(*data.get(at + 9)?))
+            }
+            _ => None,
+        };
+        let Some(next) = next else { break };
+        at = next;
+    }
+    Some(((number(6)?, number(8)?), all))
+}
+
+/// All pictures of a moving GIF one after the other take no more memory than this. Large ones are made smaller for it.
+const MOST_FRAMES: usize = 128 << 20;
+
+/// The pictures of a moving GIF, each as it looks on top of those before it. Empty for one that doesn't move.
+fn frames(data: &[u8], shape: Shape, wanted: &dyn Fn() -> bool) -> Result<(Vec<(Pixels, u32)>, (u32, u32))> {
+    let nothing = || Ok((Vec::new(), (0, 0)));
+    let Some(((w, h), parts)) = parts(data) else { return nothing() };
+    if parts.len() < 2 || w * h == 0 || w * h > 40_000_000 { return nothing(); }
+    // SAFETY: the data outlives everything that is read from it here.
+    let (_stream, decoder) = unsafe {
+        let stream = factory()?.CreateStream()?;
+        stream.InitializeFromMemory(data)?;
+        let decoder = factory()?.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+        (stream, decoder)
+    };
+    let (mut to_w, mut to_h) = target((w as u32, h as u32), shape);
+    let all = to_w as usize * to_h as usize * 4 * parts.len();
+    if all > MOST_FRAMES { let less = (MOST_FRAMES as f64 / all as f64).sqrt(); (to_w, to_h) = (((to_w as f64 * less) as u32).max(1), ((to_h as f64 * less) as u32).max(1)); }
+    let (mut screen, mut made) = (vec![0u8; w * h * 4], Vec::with_capacity(parts.len()));
+    for (at, part) in parts.iter().enumerate() {
+        if !wanted() { return nothing(); }
+        // What comes after a damaged picture is left out.
+        // SAFETY: a plain call.
+        let Ok(picture) = unsafe { decoder.GetFrame(at as u32) }.and_then(|frame| points(&frame.cast()?)) else { break };
+        let before = (part.after == 3).then(|| screen.clone());
+        let (wide, high) = ((picture.w as usize).min(part.w).min(w.saturating_sub(part.left)), (picture.h as usize).min(part.h).min(h.saturating_sub(part.top)));
+        // A damaged one may lie beside the screen, where nothing of it is seen.
+        let high = if wide == 0 { 0 } else { high };
+        let line = |y: usize| { let start = ((part.top + y) * w + part.left) * 4; start..start + wide * 4 };
+        for y in 0..high {
+            let from = &picture.data[y * picture.w as usize * 4..][..wide * 4];
+            for (to, from) in screen[line(y)].as_chunks_mut::<4>().0.iter_mut().zip(from.as_chunks::<4>().0) { if from[3] != 0 { *to = *from; } }
+        }
+        // Browsers show very short ones for a tenth of a second, and most GIFs count on that.
+        made.push((shrink(Pixels { w: w as u32, h: h as u32, data: screen.clone() }, (to_w, to_h))?, if part.pause <= 1 { 100 } else { part.pause * 10 }));
+        if let Some(before) = before { screen = before; } else if part.after == 2 { for y in 0..high { screen[line(y)].fill(0); } }
+    }
+    if made.len() < 2 { return nothing(); }
+    Ok((made, (w as u32, h as u32)))
 }
 
 /// A picture that is already in memory.
@@ -230,8 +301,9 @@ pub fn load(file: &MediaFile, shape: Shape, wanted: &dyn Fn() -> bool) -> Loaded
     let info = if file.kind == Kind::Picture { None } else { meta::read(&original.data) };
     let original = Original { orientation: info.as_ref().map_or(1, |info| info.orientation), ..original };
     if !wanted() { return Loaded::default(); }
+    if let Ok((frames, size)) = frames(&original.data, shape, wanted) && let Some((first, _)) = frames.first() { return Loaded { picture: Some(first.clone()), info, size, frames }; }
     match original.decode(shape) {
-        Ok((picture, size)) => Loaded { picture: Some(picture), info, size },
+        Ok((picture, size)) => Loaded { picture: Some(picture), info, size, frames: Vec::new() },
         Err(_) => Loaded { info, ..Default::default() },
     }
 }
@@ -283,6 +355,20 @@ fn without_bars(picture: Pixels) -> Pixels {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gif_is_taken_apart() {
+        kit::system::start_com();
+        let gif = crate::samples::MOVING;
+        let (all, size) = frames(gif, Shape::Fit(800, 800), &|| true).unwrap();
+        assert_eq!((size, all.iter().map(|(_, pause)| *pause).collect::<Vec<_>>()), ((8, 4), vec![50, 200, 100]));
+        let looks = |at: usize| all[at].0.data.as_chunks::<4>().0.iter().map(|point| match point { [0, 0, 255, 255] => 'r', [0, 255, 0, 255] => 'g', [255, 0, 0, 255] => 'b', _ => '?' }).collect::<String>();
+        assert_eq!((looks(0), looks(1), looks(2)), ("r".repeat(32), "rrrrrrrrrrgrgrrrrrgggrrrrrrrrrrr".into(), "rrrrrrrrrrrrrrrrrrrrrrbbrrrrrrbb".into()));
+        // Cut off anywhere, or with nonsense in it, it is never a reason to stop.
+        for length in 0..gif.len() { let _ = frames(&gif[..length], Shape::Fit(8, 8), &|| true); }
+        for at in 6..gif.len() { for value in [0, 0x2C, 0xFF] { let mut other = gif.to_vec(); other[at] = value; let _ = frames(&other, Shape::Fit(8, 8), &|| true); } }
+        assert!(frames(b"\xFF\xD8\xFF", Shape::Fit(8, 8), &|| true).unwrap().0.is_empty());
+    }
     use crate::media::describe;
     use crate::samples::{self, RECIPES, exif, maker_note, movie, put, raf, scratch, with_exif};
     use crate::time::Moment;

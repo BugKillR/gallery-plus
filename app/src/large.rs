@@ -4,7 +4,7 @@ use crate::app::{App, Glide, Tile, Timer};
 use crate::desk::{Large, Post};
 use crate::film::{Film, News};
 use crate::pictures::{Loaded, Shape};
-use kit::{Canvas, Picture, Rect};
+use kit::{Canvas, Picture, Pixels, Rect};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -13,18 +13,28 @@ const CLOSER: f32 = 3.0;
 const CLOSEST: f32 = 8.0;
 const NOTCH: f32 = 1.25;
 const KEPT: usize = 5;
+/// How long a photo of a slideshow stays, in milliseconds.
+pub const SLIDE: u64 = 4000;
+/// How long the mouse must be still in full screen until everything but the photo goes away.
+const STILL: u64 = 2500;
 
 /// A picture on its way somewhere, with how it is turned.
 #[derive(Clone)]
 pub struct Shown { pub picture: Picture, pub turn: u8, pub size: Option<(u32, u32)> }
 
-pub struct Preview { pub id: u32, pub shape: Shape, pub picture: Picture }
+pub struct Preview { pub id: u32, pub shape: Shape, pub picture: Picture, frames: Vec<(Pixels, u32)> }
+
+/// A photo that moves: whose it is, which of its pictures is shown, and until when.
+struct Tape { id: u32, at: usize, until: Instant, picture: Picture }
 
 pub struct LargeView {
     pub open: bool,
     /// Where pictures go, and the whole black area around them. Known as soon as the window was drawn once.
     pub stage: Rect,
     pub scale: f32,
+    /// In full screen, a photo may use all of it.
+    pub whole: bool,
+    tape: Option<Tape>,
     /// The newest first. Holds the photos on both sides, so that sliding shows them sharp right away.
     pub previews: VecDeque<Preview>,
     pub sharp: Option<Preview>,
@@ -62,20 +72,20 @@ pub struct LargeView {
 impl LargeView {
     pub fn new() -> LargeView {
         LargeView {
-            open: false, stage: Rect::default(), scale: 1.0, previews: VecDeque::new(), sharp: None, wanted_sharp: None, failed: Vec::new(), fresh: Vec::new(),
+            open: false, stage: Rect::default(), scale: 1.0, whole: false, tape: None, previews: VecDeque::new(), sharp: None, wanted_sharp: None, failed: Vec::new(), fresh: Vec::new(),
             film: None, film_path: None, broken: false, films: 0, slide: Glide::at(0.0), before: None, after: None, stepped: None,
             size: 1.0, spot: (0.0, 0.0), from: (1.0, (0.0, 0.0)), zoom: Glide::at(1.0), spin: Glide::at(0.0),
             hold: None, dragging: false, drag: 0.0, spot_from: (0.0, 0.0), trail: (0.0, Instant::now()), pace: 0.0, tilt: (0.0, None, false),
         }
     }
 
-    pub fn forget(&mut self) { self.previews.clear(); self.failed.clear(); self.fresh.clear(); (self.sharp, self.wanted_sharp) = (None, None); }
+    pub fn forget(&mut self) { self.previews.clear(); self.failed.clear(); self.fresh.clear(); (self.sharp, self.wanted_sharp, self.tape) = (None, None, None); }
 
     pub fn is_zoomed(&self) -> bool { self.size > 1.0 }
     pub fn is_playing(&self) -> bool { self.film.as_ref().is_some_and(|film| film.playing) }
 
     /// The part of the stage that a picture may use.
-    pub fn area(&self) -> Rect { self.stage.cut(24.0, 24.0, 24.0, 12.0) }
+    pub fn area(&self) -> Rect { if self.whole { self.stage } else { self.stage.cut(24.0, 24.0, 24.0, 12.0) } }
 
     /// How far everything is moved to the side right now.
     pub fn offset(&self) -> f32 { if self.dragging && !self.is_zoomed() { self.drag } else { self.slide.now() } }
@@ -101,12 +111,26 @@ impl LargeView {
     pub fn upload(&mut self, canvas: &Canvas) {
         for (id, shape, loaded, sharp) in std::mem::take(&mut self.fresh) {
             let Some(picture) = loaded.picture.and_then(|picture| canvas.upload(&picture).ok()) else { if !sharp { self.failed.push((id, shape)); } continue };
-            let preview = Preview { id, shape, picture };
+            let preview = Preview { id, shape, picture, frames: loaded.frames };
             if sharp { if self.is_zoomed() { self.sharp = Some(preview); } continue; }
             self.previews.retain(|kept| kept.id != id);
             self.previews.push_front(preview);
             self.previews.truncate(KEPT);
         }
+    }
+
+    /// Goes on with a photo that moves. Says in how many milliseconds its next picture is due, or none if it doesn't move.
+    pub fn play_tape(&mut self, canvas: &Canvas, id: u32) -> Option<u64> {
+        let Some(kept) = self.previews.iter().find(|kept| kept.id == id && !kept.frames.is_empty()) else { self.tape = None; return None };
+        let (now, pause) = (Instant::now(), |at: usize| Duration::from_millis(kept.frames[at].1 as u64));
+        if self.tape.as_ref().is_none_or(|tape| tape.id != id || tape.at >= kept.frames.len()) { self.tape = Some(Tape { id, at: 0, until: now + pause(0), picture: kept.picture.clone() }); }
+        let tape = self.tape.as_mut()?;
+        let before = tape.at;
+        // After a longer break it goes on where it was.
+        if now > tape.until + Duration::from_secs(1) { tape.until = now; }
+        while tape.until <= now { tape.at = (tape.at + 1) % kept.frames.len(); tape.until += pause(tape.at); }
+        if tape.at != before && let Ok(picture) = canvas.upload(&kept.frames[tape.at].0) { tape.picture = picture; }
+        Some(tape.until.saturating_duration_since(now).as_millis() as u64)
     }
 
     /// Where a picture goes, with the whole of it in view.
@@ -144,9 +168,70 @@ impl App {
         self.close_film();
         self.stop_slide();
         self.unzoom(false);
-        self.large.open = false;
+        (self.large.open, self.large.tape) = (false, None);
+        self.set_full(false);
         self.want_large();
         self.dirty = true;
+    }
+
+    // ---- Full screen ----
+
+    /// Only the photo, on the whole screen, or back into the window. From the sheet, the chosen photo opens.
+    pub fn set_full(&mut self, full: bool) {
+        if full && !self.large.open {
+            if self.chosen().is_none() && let Some(&first) = self.tiles.iter().find(|tile| matches!(tile, Tile::Photo(_))) { self.choose(first, true); }
+            self.show_large();
+            if !self.large.open { return; }
+        }
+        if self.full == full { return; }
+        if !full { self.stop_slides(); }
+        self.full = full;
+        self.unzoom(false);
+        self.stir();
+        self.hide_tip();
+        self.dirty = true;
+    }
+
+    /// The mouse moved, so the buttons are there again for a while.
+    pub fn stir(&mut self) {
+        if self.quiet { self.quiet = false; self.dirty = true; }
+        if self.full { self.set(Timer::Rest, STILL); } else { self.cancel(Timer::Rest); }
+    }
+
+    /// The mouse was still for a while.
+    pub fn rest(&mut self) {
+        if !self.full { return; }
+        if self.menu.is_some() || self.ask.is_some() || self.grab.is_some() { return self.set(Timer::Rest, STILL); }
+        self.hide_tip();
+        self.quiet = true;
+    }
+
+    /// Shows one photo after the other in full screen, beginning with the chosen one.
+    pub fn start_slides(&mut self) {
+        self.set_full(true);
+        if !self.full { return; }
+        self.slides = true;
+        self.set(Timer::Slides, SLIDE);
+        self.stir();
+        self.dirty = true;
+    }
+
+    /// Stays with the photo that is shown.
+    pub fn stop_slides(&mut self) {
+        if !self.slides { return; }
+        self.slides = false;
+        self.cancel(Timer::Slides);
+        self.dirty = true;
+    }
+
+    pub fn next_slide(&mut self) {
+        let (true, true, Some(i)) = (self.slides, self.large.open, self.chosen()) else { return };
+        // Not while somebody looks closer or is asked something. A video is played to its end.
+        if self.menu.is_some() || self.ask.is_some() || self.large.hold.is_some() || self.large.is_zoomed() || self.large.is_playing() { return self.set(Timer::Slides, 500); }
+        if self.photos[i].is_video() && self.large.film.is_none() && !self.large.broken { self.play_or_pause(); return self.set(Timer::Slides, 500); }
+        let first = self.tiles.iter().find_map(|tile| if let Tile::Photo(i) = tile { Some(*i) } else { None });
+        self.set(Timer::Slides, SLIDE);
+        if let Some(next) = self.beside(1).or(first).filter(|&next| next != i) { self.choose(Tile::Photo(next), true); }
     }
 
     /// Opens a folder, or shows a photo large.
@@ -175,6 +260,7 @@ impl App {
         let i = self.chosen()?;
         let photo = &self.photos[i];
         if let Some(picture) = self.large.film.as_ref().and_then(|film| film.picture.as_ref()) { return Some(Shown { picture: picture.clone(), turn: photo.turn, size: None }); }
+        if let Some(tape) = self.large.tape.as_ref().filter(|tape| tape.id == photo.id) { return Some(Shown { picture: tape.picture.clone(), turn: photo.turn, size: photo.size }); }
         if let Some(sharp) = self.large.sharp.as_ref().filter(|sharp| sharp.id == photo.id) { return Some(Shown { picture: sharp.picture.clone(), turn: photo.turn, size: photo.size }); }
         self.best(i)
     }
@@ -310,8 +396,8 @@ impl App {
 
     fn click_at(&mut self, at: (f32, f32)) {
         if self.is_near_arrow(at) { self.step(if at.0 < self.large.stage.center().0 { -1 } else { 1 }); }
-        else if self.is_on_picture(at) { self.play_or_pause(); }
-        else { self.close_large(); }
+        else if self.is_on_picture(at) { self.stop_slides(); self.play_or_pause(); }
+        else if !self.full { self.close_large(); }
     }
 
     /// Two fingers sideways on a touchpad, or a tilted wheel. One movement is one photo, however long it rolls on.

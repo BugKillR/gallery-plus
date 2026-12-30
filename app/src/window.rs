@@ -11,14 +11,16 @@ use crate::shell::Place;
 use crate::update;
 use crate::words::count;
 use kit::canvas::Graphics;
-use kit::system::{blend_title_bar, choose_folder, is_down, moves, open, say};
+use kit::system::{blend_title_bar, choose_folder, is_down, moves, open, open_with, opens_with_us, say};
 use kit::ui::Role;
 use kit::windows::Win32::Foundation::*;
-use kit::windows::Win32::Graphics::Gdi::{GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, ScreenToClient, ValidateRect};
+use kit::windows::Win32::Graphics::Gdi::{GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow, ScreenToClient, ValidateRect};
 use kit::windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL};
+use kit::windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use kit::windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use kit::windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use kit::windows::Win32::System::Ole::*;
+use kit::windows::Win32::System::Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, SetThreadExecutionState};
 use kit::windows::Win32::System::Threading::{GetStartupInfoW, STARTF_USEPOSITION, STARTUPINFOW};
 use kit::windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT, MODIFIERKEYS_FLAGS};
 use kit::windows::Win32::UI::Accessibility::UiaRootObjectId;
@@ -37,7 +39,12 @@ use std::time::{Duration, Instant};
 const NAME: PCWSTR = w!("GalleryPlus");
 const TIMER: usize = 1;
 
-pub struct Shell { pub app: App, pub canvas: Canvas, title: String, clicks: (u32, Instant, (f32, f32), Option<Button>), tracked: bool, broken: u32 }
+pub struct Shell { pub app: App, pub canvas: Canvas, title: String, clicks: (u32, Instant, (f32, f32), Option<Button>), tracked: bool, broken: u32,
+    /// Where the window was before it filled the screen, and whether the screen may not go dark.
+    before: Option<WINDOWPLACEMENT>, awake: bool }
+
+/// Marks what one window of the app tells another one: which photo to open.
+const OPEN: usize = 0x47_50_31;
 
 thread_local! { static SHELL: RefCell<Option<Shell>> = const { RefCell::new(None) }; }
 
@@ -80,7 +87,9 @@ impl Shell {
         match self.app.hot.as_ref().and_then(|act| self.app.zone(act)) { Some(zone) if zone.role == Role::Field => IDC_IBEAM, Some(zone) if zone.hand => IDC_HAND, _ => IDC_ARROW }
     }
 
-    fn show_cursor(&self) { unsafe { if let Ok(cursor) = LoadCursorW(None, self.cursor()).or_else(|_| LoadCursorW(None, IDC_SIZENS)) { SetCursor(Some(cursor)); } } }
+    fn show_cursor(&self) { unsafe {
+        if self.app.quiet { SetCursor(None); return; }
+        if let Ok(cursor) = LoadCursorW(None, self.cursor()).or_else(|_| LoadCursorW(None, IDC_SIZENS)) { SetCursor(Some(cursor)); } } }
 }
 
 fn held() -> Held { Held { ctrl: is_down(VK_CONTROL), shift: is_down(VK_SHIFT), alt: is_down(VK_MENU) } }
@@ -123,7 +132,7 @@ pub fn run(data: Data, folder: Option<String>) -> Result<()> {
         post.aim(window);
         let graphics = graphics.join().unwrap_or_else(|_| Graphics::open())?;
         let canvas = Canvas::new(graphics, Some(window), client_size(window), scale)?;
-        SHELL.with(|shell| *shell.borrow_mut() = Some(Shell { app, canvas, title: String::new(), clicks: (0, Instant::now(), (0.0, 0.0), None), tracked: false, broken: 0 }));
+        SHELL.with(|shell| *shell.borrow_mut() = Some(Shell { app, canvas, title: String::new(), clicks: (0, Instant::now(), (0.0, 0.0), None), tracked: false, broken: 0, before: None, awake: false }));
 
         // Waits a moment for the folder, so that the window doesn't open empty.
         while with(|shell| { shell.app.pump(); shell.app.tick(); shell.app.is_holding() }) == Some(true) { MsgWaitForMultipleObjects(None, false, 5, QS_ALLINPUT); }
@@ -132,7 +141,8 @@ pub fn run(data: Data, folder: Option<String>) -> Result<()> {
         with(Shell::paint);
         let _ = ShowWindow(window, SW_SHOWDEFAULT);
         settle(window);
-        if update::is_installed() { with(|shell| shell.app.look_for_update()); }
+        // Not when Windows was only asked to open a photo.
+        if update::is_installed() { with(|shell| if !shell.app.is_visit() { shell.app.look_for_update(); }); }
 
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
@@ -152,10 +162,70 @@ unsafe fn icon(module: HINSTANCE, size: SYSTEM_METRICS_INDEX) -> HICON {
     }
 }
 
+/// Lets a window that is open already show a photo, with the same data. False if there is none that takes it.
+pub fn hand_over(data: &str, photo: &str) -> bool {
+    let text: Vec<u16> = format!("{data}\0{photo}").encode_utf16().collect();
+    let load = COPYDATASTRUCT { dwData: OPEN, cbData: (text.len() * 2) as u32, lpData: text.as_ptr() as *mut _ };
+    let mut last = None;
+    // SAFETY: the text outlives the calls, which wait for their answers.
+    unsafe {
+        while let Ok(window) = FindWindowExW(None, last, NAME, None) {
+            last = Some(window);
+            // Only who was just clicked may bring a window to the front, and passes that on here.
+            let mut process = 0;
+            GetWindowThreadProcessId(window, Some(&mut process));
+            let _ = AllowSetForegroundWindow(process);
+            let mut taken = 0;
+            SendMessageTimeoutW(window, WM_COPYDATA, WPARAM(0), LPARAM(&load as *const _ as isize), SMTO_ABORTIFHUNG, 1000, Some(&mut taken));
+            if taken == 1 { return true; }
+        }
+    }
+    false
+}
+
+/// Another start of the app has a photo to open. False if this isn't the right window for it.
+fn take_over(window: HWND, lparam: LPARAM) -> bool {
+    // SAFETY: Windows hands over a copy that lasts as long as the message, with its true size.
+    let text = unsafe {
+        let Some(load) = (lparam.0 as *const COPYDATASTRUCT).as_ref().filter(|load| load.dwData == OPEN && !load.lpData.is_null() && load.cbData < 1 << 17) else { return false };
+        String::from_utf16_lossy(std::slice::from_raw_parts(load.lpData as *const u16, load.cbData as usize / 2))
+    };
+    let Some((data, photo)) = text.split_once('\0') else { return false };
+    if with(|shell| crate::media::is_same(data, &shell.app.data.folder) && shell.app.open_photo(photo)) != Some(true) { return false; }
+    unsafe { if IsIconic(window).as_bool() { let _ = ShowWindow(window, SW_RESTORE); } let _ = SetForegroundWindow(window); }
+    true
+}
+
+/// Fills the whole screen that the window is on, or puts it back where it was.
+fn fill_screen(window: HWND, full: bool) {
+    unsafe {
+        let style = GetWindowLongPtrW(window, GWL_STYLE);
+        if full {
+            let mut place = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            let mut about = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetWindowPlacement(window, &mut place);
+            let _ = GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &mut about);
+            with(|shell| shell.before = Some(place));
+            SetWindowLongPtrW(window, GWL_STYLE, style & !(WS_OVERLAPPEDWINDOW.0 as isize));
+            let r = about.rcMonitor;
+            let _ = SetWindowPos(window, Some(HWND_TOP), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        } else if let Some(place) = with(|shell| shell.before.take()).flatten() {
+            SetWindowLongPtrW(window, GWL_STYLE, style | WS_OVERLAPPEDWINDOW.0 as isize);
+            let _ = SetWindowPlacement(window, &place);
+            let _ = SetWindowPos(window, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        }
+    }
+}
+
 /// After every message: what the app wants outside of itself, and when it has to be drawn or woken again.
 fn settle(window: HWND) {
+    let full = with(|shell| (shell.app.full != shell.before.is_some()).then_some(shell.app.full)).flatten();
+    if let Some(full) = full { fill_screen(window, full); }
     let Some((after, next, title)) = with(|shell| {
         let app = &mut shell.app;
+        // Nobody touches the mouse while watching, and the screen stays on anyway.
+        let awake = app.slides || app.large.is_playing();
+        if awake != shell.awake { shell.awake = awake; unsafe { SetThreadExecutionState(if awake { ES_CONTINUOUS | ES_DISPLAY_REQUIRED } else { ES_CONTINUOUS }); } }
         let title = format!("{} - Gallery+", app.title());
         let changed = shell.title != title;
         if changed { shell.title.clone_from(&title); }
@@ -188,7 +258,9 @@ fn outside(window: HWND, event: AfterEvent) {
             let title = format!("Choose where to {} {}", if moving { "move" } else { "copy" }, count(shots.len(), "photo"));
             if let Some(target) = choose_folder(window, &title, start.as_deref()) { with(|shell| shell.app.transfer(shots, &target, moving)); }
         }
-        AfterEvent::Open(path) => if !open(&path) { with(|shell| shell.app.finish("Windows couldn't open it.".into(), false)); }
+        AfterEvent::ChooseApp => { open("ms-settings:defaultapps?registeredAppUser=Gallery%2B"); }
+        // If the app is what Windows opens it with, Windows asks for another one.
+        AfterEvent::Open(path) => if !(if opens_with_us(&path) { open_with(&path) } else { open(&path) }) { with(|shell| shell.app.finish("Windows couldn't open it.".into(), false)); }
         AfterEvent::Update(setup) => match update::start(&setup) {
             Ok(()) => if with(|shell| shell.app.close()) == Some(true) { unsafe { let _ = DestroyWindow(window); } return; },
             Err(error) => { with(|shell| shell.app.fail_update(&error, "Windows didn't let the update start. You can also download the setup from the app's page on GitHub.")); }
@@ -241,7 +313,8 @@ fn handle(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
             // Something else is using the app right now. What came in would otherwise be forgotten.
             if with(|shell| shell.app.pump()).is_none() { unsafe { let _ = PostMessageW(Some(window), WM_APP, WPARAM(0), LPARAM(0)); } return done; }
         }
-        WM_TIMER => { with(|shell| shell.app.tick()); }
+        WM_TIMER => { with(|shell| { let quiet = shell.app.quiet; shell.app.tick(); if shell.app.quiet != quiet && shell.app.mouse.is_some() { shell.show_cursor(); } }); }
+        WM_COPYDATA => { result = Some(LRESULT(take_over(window, lparam) as isize)); }
         WM_PAINT => {
             unsafe { let _ = ValidateRect(Some(window), None); }
             with(|shell| if shell.app.is_holding() { shell.app.dirty = false; } else { shell.paint(); });
@@ -428,7 +501,7 @@ pub fn stand_in(bench: crate::checks::Bench) -> HWND {
     let window = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("Checks"), WINDOW_STYLE(0), 0, 0, 1440, 850, Some(HWND_MESSAGE), None, None, None).unwrap() };
     let crate::checks::Bench { mut app, canvas } = bench;
     app.window = window;
-    SHELL.with(|shell| *shell.borrow_mut() = Some(Shell { app, canvas, title: String::new(), clicks: (0, Instant::now(), (0.0, 0.0), None), tracked: false, broken: 0 }));
+    SHELL.with(|shell| *shell.borrow_mut() = Some(Shell { app, canvas, title: String::new(), clicks: (0, Instant::now(), (0.0, 0.0), None), tracked: false, broken: 0, before: None, awake: false }));
     window
 }
 
