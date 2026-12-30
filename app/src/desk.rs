@@ -6,6 +6,7 @@ use crate::marks::Marks;
 use crate::media::{self, FolderEntry, Glance, Kind, Listing, MediaFile, Shot};
 use crate::meta::Info;
 use crate::pictures::{self, Loaded, Shape};
+use crate::veil::Veil;
 use kit::windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use kit::windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use kit::windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
@@ -23,7 +24,7 @@ use crate::update::Update;
 
 /// Which small picture is meant.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum SmallKey { Photo(u32), Info(u32), Mini(u32, u8) }
+pub enum SmallKey { Photo(u32), Info(u32), Mini(u32, u8), Person(u32) }
 
 /// What the side bar starts with.
 pub struct Roots { pub places: Vec<(String, String, Icon)>, pub pinned: Vec<(String, bool)> }
@@ -50,6 +51,10 @@ pub enum Message {
     Gathered(u64, Vec<Shot>),
     Recycled { gone: Vec<String>, of: usize, what: String, folder: Option<String> },
     Film(u32, News),
+    /// The photo in which somebody chooses a cover image.
+    Cutting(u32, Option<Pixels>),
+    /// How far looking for faces is, and which search that is.
+    Faces(Arc<AtomicBool>, crate::people::Progress),
     /// What GitHub says about the newest version, how much of its setup is there, and where it is in the end.
     Newest(io::Result<Option<Update>>),
     FetchedPart(Arc<AtomicBool>, f32),
@@ -73,13 +78,13 @@ impl Post {
     pub fn take(&self) -> Vec<Message> { std::mem::take(&mut *self.queue.lock().unwrap()) }
 }
 
-pub enum Task { Small(SmallKey, MediaFile, Shape), Glance(u32, String), About(u32, MediaFile) }
+pub enum Task { Small(SmallKey, MediaFile, Shape), Glance(u32, String, Arc<Veil>), About(u32, MediaFile), Face(u32, crate::people::Cover, Shape) }
 
 #[derive(PartialEq, Clone, Copy)]
 enum Key { Small(SmallKey, Shape), Glance(u32), About(u32) }
 
 impl Task {
-    fn key(&self) -> Key { match self { Task::Small(key, _, shape) => Key::Small(*key, *shape), Task::Glance(id, _) => Key::Glance(*id), Task::About(id, _) => Key::About(*id) } }
+    fn key(&self) -> Key { match self { Task::Small(key, _, shape) => Key::Small(*key, *shape), Task::Glance(id, ..) => Key::Glance(*id), Task::About(id, _) => Key::About(*id), Task::Face(who, _, shape) => Key::Small(SmallKey::Person(*who), *shape) } }
 }
 
 #[derive(Default)]
@@ -162,7 +167,7 @@ impl Drop for Desk {
 }
 
 /// A file that makes Windows' own parts stumble must not end the app.
-fn careful<T>(work: impl FnOnce() -> T) -> Option<T> { catch_unwind(AssertUnwindSafe(work)).ok() }
+pub fn careful<T>(work: impl FnOnce() -> T) -> Option<T> { catch_unwind(AssertUnwindSafe(work)).ok() }
 
 fn work((board, more): &(Mutex<Board>, Condvar), post: &Post, favorites: &Marks) {
     enum Next { Task(Task), Details(u32, MediaFile) }
@@ -183,7 +188,11 @@ fn work((board, more): &(Mutex<Board>, Condvar), post: &Post, favorites: &Marks)
         let key = task.key();
         post.send(match task {
             Task::Small(key, file, shape) => Message::Small(key, shape, careful(|| pictures::thumbnail(&file, shape)).flatten()),
-            Task::Glance(id, folder) => Message::Glance(id, careful(|| media::look_into(&folder, favorites)).unwrap_or(Err(io::ErrorKind::Other.into()))),
+            Task::Glance(id, folder, veil) => Message::Glance(id, careful(|| media::look_into(&folder, &veil, favorites)).unwrap_or(Err(io::ErrorKind::Other.into()))),
+            Task::Face(who, cover, shape) => {
+                let (Shape::Fit(side, _) | Shape::Cover(side, _)) = shape;
+                Message::Small(SmallKey::Person(who), shape, careful(|| pictures::cover(&media::describe(&cover.path).ok()?, cover.turn, &cover.cut, side)).flatten())
+            }
             Task::About(id, file) => { let (info, size) = careful(|| pictures::about(&file)).unwrap_or_default(); Message::About(id, info, size) }
         });
         board.lock().unwrap().busy.retain(|busy| *busy != key);

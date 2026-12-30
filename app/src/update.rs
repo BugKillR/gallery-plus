@@ -127,7 +127,7 @@ impl App {
         self.close_film();
         self.menu = None;
         self.focus = Focus::Zone(if yes.is_empty() { Act::AskSide } else { Act::AskMain });
-        self.ask = Some(Ask { title: title.into(), detail, yes, no, field: None, wrong: None, part, about: AskFor::Update });
+        self.ask = Some(Ask { title: title.into(), detail, yes, no, field: None, wrong: None, part, about: AskFor::Update, cutting: None });
         self.dirty = true;
     }
 

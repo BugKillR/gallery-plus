@@ -141,6 +141,8 @@ impl App {
         let moves = match std::mem::take(&mut self.undo) {
             Undo::Nothing => return,
             Undo::Moves(moves) => moves,
+            Undo::People(change) => return self.undo_people(change),
+            Undo::Hidden(folder) => return self.set_hidden(&folder, false),
             Undo::Album { id, shots, put } => return if put { self.take_from(id, shots, false) } else { self.put_into(id, shots) },
         };
         let post = self.post.clone();
@@ -158,6 +160,7 @@ impl App {
     // ---- Names, new folders, deleting ----
 
     pub fn ask_rename(&mut self) {
+        if let Some(Tile::Person(_)) = self.current { return self.ask_name_here(); }
         let Some(tile) = self.current.filter(|_| self.job.is_none()) else { return };
         self.close_film();
         let (files, name, detail): (Vec<String>, String, String) = match tile {
@@ -167,6 +170,7 @@ impl App {
                 let detail = if photo.files.len() > 1 { format!("The {} file get the same name.", photo.format().replace(" + ", " and the ")) } else { String::new() };
                 (photo.files.iter().map(|file| file.path.clone()).collect(), photo.name().to_owned(), detail)
             }
+            Tile::Person(_) => return,
         };
         self.ask(format!("Rename {name}"), detail, "Rename", Some(&name), AskFor::Rename { files, folder: matches!(tile, Tile::Folder(_)) });
     }
@@ -203,7 +207,7 @@ impl App {
         if self.ask.is_some() { return; }
         let field = text.map(|text| { let mut field = Edit::new(200); field.set(text); field.select_all(); field });
         self.focus = if field.is_some() { Focus::Ask } else { Focus::Zone(crate::app::Act::AskMain) };
-        self.ask = Some(Ask { title, detail, yes, no: "Cancel", field, wrong: None, part: None, about });
+        self.ask = Some(Ask { title, detail, yes, no: "Cancel", field, wrong: None, part: None, about, cutting: None });
         self.start_blinking();
         self.dirty = true;
     }
@@ -239,6 +243,19 @@ impl App {
             AskFor::RenameAlbum(id) => self.rename_album(*id, &text),
             AskFor::DeleteAlbum(id) => return self.delete_album(*id),
             AskFor::Delete { .. } => { if let AskFor::Delete { paths, what, folder } = ask.about { self.delete(paths, what, folder); } return; }
+            AskFor::NamePerson(who) => self.name_person(*who, &text),
+            AskFor::Cover(who) => match ask.cutting.take() {
+                Some(cutting) if cutting.frame.is_some() => return self.save_cover(*who, cutting),
+                // The photo isn't there yet.
+                cutting => { ask.cutting = cutting; self.ask = Some(ask); self.focus = Focus::Zone(crate::app::Act::AskMain); return; }
+            },
+            AskFor::JoinPeople { from, into } => return self.join_people(*from, *into),
+            AskFor::ForgetPeople => return self.forget_people(),
+            AskFor::Pin(step) => {
+                let wrong = self.answer_pin(step.clone(), &text);
+                if wrong.is_some() && let Some(field) = &mut ask.field { field.set(""); }
+                wrong
+            }
             AskFor::Update => return,
         };
         if wrong.is_some() { ask.wrong = wrong; self.ask = Some(ask); self.focus = Focus::Ask; }
@@ -300,7 +317,7 @@ impl App {
             if sharing { "program or folder" } else { "folder, here or in File Explorer" }), false);
     }
 
-    pub fn can_paste(&self) -> bool { self.scope != Scope::Favorites && Clipboard::has(FILES) }
+    pub fn can_paste(&self) -> bool { matches!(self.scope, Scope::Folder | Scope::Deep | Scope::Album(_)) && Clipboard::has(FILES) }
 
     pub fn paste(&mut self) {
         if self.job.is_some() || !self.can_paste() { return; }
@@ -318,7 +335,7 @@ impl App {
     }
 
     pub fn copy_path(&mut self, menu: bool) {
-        let paths: Vec<String> = match self.current { Some(Tile::Folder(i)) => vec![self.folders[i].entry.path.clone()], _ => self.targets(menu).into_iter().map(|i| self.photos[i].path().to_owned()).collect() };
+        let paths: Vec<String> = match self.current { Some(Tile::Folder(i)) => vec![self.folders[i].entry.path.clone()], Some(Tile::Person(_)) => return, _ => self.targets(menu).into_iter().map(|i| self.photos[i].path().to_owned()).collect() };
         if paths.is_empty() { return; }
         let done = copy_text(self.window, &paths.join("\r\n"));
         self.finish(if !done { BUSY.into() } else if paths.len() == 1 { format!("Copied the path {}", paths[0]) } else { format!("Copied {}.", count(paths.len(), "path")) }, false);

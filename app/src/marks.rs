@@ -4,6 +4,7 @@
 use crate::data::{Move, followed, save};
 use crate::media::{MediaFile, Shot, exists, is_inside, is_same, join, key, name_of, parent, root, split_name};
 use crate::time::{self, Ticks};
+use crate::veil::Veil;
 use kit::json::Json;
 use std::collections::HashMap;
 use std::io;
@@ -57,7 +58,11 @@ impl Marks {
 
     pub fn has(&self, path: &str) -> bool { self.inner.lock().unwrap().by_path.contains_key(&key(path)) }
 
-    pub fn count(&self) -> usize { self.inner.lock().unwrap().entries.len() }
+    /// How many there are, without those that are out of sight.
+    pub fn count(&self, veil: &Veil) -> usize {
+        let inner = self.inner.lock().unwrap();
+        if veil.is_empty() { inner.entries.len() } else { inner.entries.iter().filter(|entry| !veil.covers(&entry.files[0])).count() }
+    }
     pub fn all(&self) -> Vec<Entry> { self.inner.lock().unwrap().entries.clone() }
 
     pub fn contains(&self, shot: &[MediaFile]) -> bool {
@@ -66,7 +71,7 @@ impl Marks {
     }
 
     /// Favorites in a folder and in the folders inside.
-    pub fn count_in(&self, folder: &str) -> usize { self.inner.lock().unwrap().entries.iter().filter(|entry| is_inside(&entry.files[0], folder)).count() }
+    pub fn count_in(&self, folder: &str, veil: &Veil) -> usize { self.inner.lock().unwrap().entries.iter().filter(|entry| is_inside(&entry.files[0], folder) && !veil.covers(&entry.files[0])).count() }
 
     pub fn set(&self, shots: &[&Shot], favorite: bool) -> io::Result<()> {
         self.change(|inner| {
@@ -273,21 +278,21 @@ mod tests {
         let hearts = Marks::open(store.clone());
         hearts.set(&[&shot(&[&jpeg, &raf]), &shot(&[&other])], true).unwrap();
         hearts.set(&[&shot(&[&jpeg, &raf])], true).unwrap();
-        assert_eq!(hearts.count(), 2, "a favorite counts once");
+        assert_eq!(hearts.count(&Veil::default()), 2, "a favorite counts once");
         assert!(Marks::open(store.clone()).contains(&shot(&[&jpeg])), "favorites are still there after a restart");
-        assert_eq!((hearts.count_in(&folder), hearts.count_in(&join(&folder, "deep"))), (2, 1), "favorites in a folder include those further inside");
+        assert_eq!((hearts.count_in(&folder, &Veil::default()), hearts.count_in(&join(&folder, "deep"), &Veil::default())), (2, 1), "favorites in a folder include those further inside");
 
         std::fs::remove_file(&jpeg).unwrap();
-        assert_eq!(list_marked(&hearts, &AtomicBool::new(false)).shots.len(), 2, "without its JPEG, the RAW file is still a favorite");
+        assert_eq!(list_marked(&hearts, &Veil::default(), &AtomicBool::new(false)).shots.len(), 2, "without its JPEG, the RAW file is still a favorite");
 
         let elsewhere = join(&work, "elsewhere");
         std::fs::create_dir_all(&elsewhere).unwrap();
         let moved = join(&elsewhere, "renamed.jpg");
         std::fs::copy(&other, &moved).unwrap();
-        hearts.recognize(&list(&elsewhere).unwrap().shots);
+        hearts.recognize(&list(&elsewhere, &Veil::default()).unwrap().shots);
         assert!(!hearts.contains(&shot(&[&moved])), "a copy of a favorite isn't one");
         std::fs::remove_file(&other).unwrap();
-        assert!(hearts.recognize(&list(&elsewhere).unwrap().shots));
+        assert!(hearts.recognize(&list(&elsewhere, &Veil::default()).unwrap().shots));
         assert!(hearts.contains(&shot(&[&moved])), "a favorite is recognized after another program moved and renamed it");
 
         let place = join(&work, "new place");
@@ -299,12 +304,12 @@ mod tests {
         let (c, d) = (put(&folder, "c.jpg", None, None), put(&folder, "d.jpg", None, None));
         second.set(&[&shot(&[&c])], true).unwrap();
         hearts.set(&[&shot(&[&d])], true).unwrap();
-        assert_eq!(Marks::open(store.clone()).count(), 4, "two windows don't undo each other's favorites");
+        assert_eq!(Marks::open(store.clone()).count(&Veil::default()), 4, "two windows don't undo each other's favorites");
         std::fs::remove_file(&c).unwrap();
-        assert_eq!(list_marked(&hearts, &AtomicBool::new(false)).missing, 1, "a favorite whose file is gone is counted as missing");
+        assert_eq!(list_marked(&hearts, &Veil::default(), &AtomicBool::new(false)).missing, 1, "a favorite whose file is gone is counted as missing");
         assert_eq!(hearts.forget_missing().unwrap(), 1, "and can be forgotten");
         hearts.set(&[&group(vec![describe(&d).unwrap()])[0]], false).unwrap();
-        assert_eq!(Marks::open(store.clone()).count(), 2, "a heart can be taken away");
+        assert_eq!(Marks::open(store.clone()).count(&Veil::default()), 2, "a heart can be taken away");
 
         let turns = Marks::open(join(&work, "turns.json"));
         let (one, both) = (shot(&[&d]), shot(&[&d, &raf]));
@@ -312,13 +317,13 @@ mod tests {
         turns.turn(&[&one], 1).unwrap();
         assert_eq!((turns.turn_of(&one), turns.turn_of(&shot(&[&raf])), Marks::open(join(&work, "turns.json")).turn_of(&one)), (2, 2, 2), "a photo stays turned, with its RAW file");
         turns.moved(&[(folder.clone(), join(&work, "gone"))]).unwrap();
-        assert_eq!((turns.turn_of(&one), turns.count_in(&join(&work, "gone"))), (0, 1), "and goes along");
+        assert_eq!((turns.turn_of(&one), turns.count_in(&join(&work, "gone"), &Veil::default())), (0, 1), "and goes along");
         turns.moved(&[(join(&work, "gone"), folder.clone())]).unwrap();
         turns.turn(&[&one], 2).unwrap();
-        assert_eq!(Marks::open(join(&work, "turns.json")).count(), 0, "turned all the way round, there is nothing to remember");
+        assert_eq!(Marks::open(join(&work, "turns.json")).count(&Veil::default()), 0, "turned all the way round, there is nothing to remember");
 
         std::fs::write(&store, "{ broken").unwrap();
-        assert_eq!(Marks::open(store.clone()).count(), 3, "with a damaged file, the state before the last change takes over");
+        assert_eq!(Marks::open(store.clone()).count(&Veil::default()), 3, "with a damaged file, the state before the last change takes over");
         assert_eq!(std::fs::read_dir(&work).unwrap().flatten().filter(|file| file.file_name().to_string_lossy().starts_with("favorites.json.damaged-")).count(), 1, "and the damaged one is kept");
     }
 
@@ -334,7 +339,7 @@ mod tests {
         other.set(&[&b], true).unwrap();
         other.rename("Japan").unwrap();
         one.look_again();
-        assert_eq!((one.name().as_deref(), one.count(), one.has(&a[0].path.to_uppercase()), one.has("C:\\else.jpg")), (Some("Japan"), 2, true, false), "two windows can use the same album");
+        assert_eq!((one.name().as_deref(), one.count(&Veil::default()), one.has(&a[0].path.to_uppercase()), one.has("C:\\else.jpg")), (Some("Japan"), 2, true, false), "two windows can use the same album");
 
         // A file is moved by another program, while the two windows know different things.
         let c = shot("c.jpg");
@@ -342,13 +347,13 @@ mod tests {
         let moved = join(&work, "elsewhere\\a.jpg");
         std::fs::create_dir_all(join(&work, "elsewhere")).unwrap();
         std::fs::rename(&a[0].path, &moved).unwrap();
-        assert!(other.recognize(&list(&join(&work, "elsewhere")).unwrap().shots));
+        assert!(other.recognize(&list(&join(&work, "elsewhere"), &Veil::default()).unwrap().shots));
         let now = Marks::open(store.clone());
-        assert!(now.count() == 3 && now.has(&moved) && now.has(&c[0].path), "finding a photo again doesn't undo what the other window did");
+        assert!(now.count(&Veil::default()) == 3 && now.has(&moved) && now.has(&c[0].path), "finding a photo again doesn't undo what the other window did");
 
         one.discard().unwrap();
-        assert!(other.set(&[&a], false).is_err() && !other.recognize(&list(&work).unwrap().shots) && !exists(&store), "a deleted album doesn't come back");
-        assert_eq!((Marks::open(store.clone()).name(), Marks::open(store).count()), (None, 0));
+        assert!(other.set(&[&a], false).is_err() && !other.recognize(&list(&work, &Veil::default()).unwrap().shots) && !exists(&store), "a deleted album doesn't come back");
+        assert_eq!((Marks::open(store.clone()).name(), Marks::open(store).count(&Veil::default())), (None, 0));
     }
 
     #[test]
@@ -372,16 +377,16 @@ mod tests {
         assert!(days().len() == DAYS && !days().contains(&"favorites-2020-01-10.json".into()), "but not forever: {:?}", days());
 
         std::fs::remove_file(&store).unwrap();
-        assert_eq!(Marks::open(store.clone()).count(), 2, "even a deleted file comes back, as it was before the last change");
+        assert_eq!(Marks::open(store.clone()).count(&Veil::default()), 2, "even a deleted file comes back, as it was before the last change");
         hearts.set(&[&shot("fourth.jpg")], true).unwrap();
-        assert_eq!(Marks::open(store.clone()).count(), 3);
+        assert_eq!(Marks::open(store.clone()).count(&Veil::default()), 3);
 
         // Another program holds on to the file.
         let held = { use std::os::windows::fs::OpenOptionsExt; std::fs::OpenOptions::new().read(true).share_mode(0).open(&store).unwrap() };
         let late = Marks::open(store.clone());
-        assert!(late.set(&[&shot("fifth.jpg")], true).is_err() && late.count() == 2, "what can't be read isn't written over");
+        assert!(late.set(&[&shot("fifth.jpg")], true).is_err() && late.count(&Veil::default()) == 2, "what can't be read isn't written over");
         drop(held);
         late.set(&[&shot("fifth.jpg")], true).unwrap();
-        assert_eq!(Marks::open(store).count(), 4, "and everything is there again afterwards");
+        assert_eq!(Marks::open(store).count(&Veil::default()), 4, "and everything is there again afterwards");
     }
 }

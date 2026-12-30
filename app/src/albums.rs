@@ -5,6 +5,7 @@ use crate::data::Album;
 use crate::desk::Message;
 use crate::input::{Command, Item, Menu};
 use crate::media::{self, Shot, key};
+use crate::veil::Veil;
 use crate::words::{count, number};
 use kit::system::why;
 use std::collections::HashSet;
@@ -35,12 +36,14 @@ impl App {
         let (known, new): (Vec<Shot>, Vec<Shot>) = shots.into_iter().partition(|shot| album.photos.contains(shot));
         if let Err(error) = album.photos.set(&new.iter().collect::<Vec<_>>(), true) { return self.fail_album(&error); }
         let name = &album.name;
-        let text = match (new.len(), known.len()) {
+        let unseen = new.iter().any(|shot| self.data.veil.covers(&shot[0].path));
+        let mut text = match (new.len(), known.len()) {
             (0, 1) => format!("{} is already in {name}.", self.call(&known)),
             (0, _) => format!("These are already in {name}."),
             (_, 0) => format!("Added {} to {name}.", self.call(&new)),
             (_, some) => format!("Added {} to {name}. {} in it already.", self.call(&new), if some == 1 { "1 was".into() } else { format!("{} were", number(some)) }),
         };
+        if unseen { text += " Photos of hidden or secure folders aren't shown there."; }
         for photo in &mut self.photos { photo.selected = false; }
         let undo = !new.is_empty();
         if undo { self.undo = Undo::Album { id, shots: new, put: true }; }
@@ -60,7 +63,7 @@ impl App {
     }
 
     /// Takes photos out of the open album.
-    pub fn take_out(&mut self, menu: bool) { if let Scope::Album(id) = self.scope { let shots = self.shots(&self.targets(menu)); self.take_from(id, shots, true); } }
+    pub fn take_out(&mut self, menu: bool) { if let Scope::Person(_) = self.scope { return self.not_person(menu); } if let Scope::Album(id) = self.scope { let shots = self.shots(&self.targets(menu)); self.take_from(id, shots, true); } }
 
     /// Files from anywhere, for example dropped from File Explorer. Of a RAW file and its JPEG, one is enough to find the other.
     pub fn gather(&mut self, paths: Vec<String>, id: u64) {
@@ -84,7 +87,7 @@ impl App {
 
     pub fn ask_delete_album(&mut self, id: u64) {
         let Some(album) = self.album(id) else { return };
-        let detail = match album.photos.count() { 0 => "It is empty.".into(), 1 => "Only the album goes. The photo in it stays where it is.".into(), some => format!("Only the album goes. The {} in it stay where they are.", count(some, "photo")) };
+        let detail = match album.photos.count(&Veil::default()) { 0 => "It is empty.".into(), 1 => "Only the album goes. The photo in it stays where it is.".into(), some => format!("Only the album goes. The {} in it stay where they are.", count(some, "photo")) };
         self.ask(format!("Delete the album {}?", album.name), detail, "Delete", None, AskFor::DeleteAlbum(id));
     }
 

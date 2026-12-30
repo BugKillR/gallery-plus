@@ -58,6 +58,7 @@ impl Host for Screen {
                 (Deed::Type(text), act) => app.type_in(&act, text),
                 (Deed::Slide(to), Act::Volume) => app.set_volume(to),
                 (Deed::Slide(to), Act::Seek) => app.seek(to),
+                (Deed::Slide(to), Act::CutZoom) => app.slide_cutting(to),
                 (Deed::Run | Deed::Choose, act) => app.run(act),
                 _ => {}
             }
@@ -67,11 +68,11 @@ impl Host for Screen {
     }
 
     fn words(&self, thing: i32) -> Option<String> {
-        with(|shell| Some(match act(shell, thing)? { Act::Search => shell.app.search.text().to_owned(), Act::AskField => shell.app.ask.as_ref()?.field.as_ref()?.text().to_owned(), _ => return None })).flatten()
+        with(|shell| Some(match act(shell, thing)? { Act::Search => shell.app.search.text().to_owned(), Act::AskField => shell.app.ask.as_ref()?.field.as_ref()?.shown().into_owned(), _ => return None })).flatten()
     }
 
     fn part(&self, thing: i32) -> Option<f64> {
-        with(|shell| Some(match act(shell, thing)? { Act::Volume => if shell.app.data.muted { 0.0 } else { shell.app.data.volume as f64 }, Act::Seek => { let film = shell.app.large.film.as_ref()?; film.position() / film.length().max(0.1) }, _ => return None })).flatten()
+        with(|shell| Some(match act(shell, thing)? { Act::Volume => if shell.app.data.muted { 0.0 } else { shell.app.data.volume as f64 }, Act::Seek => { let film = shell.app.large.film.as_ref()?; film.position() / film.length().max(0.1) }, Act::CutZoom => shell.app.ask.as_ref()?.cutting.as_ref()?.part() as f64, _ => return None })).flatten()
     }
 
     fn listen(&self) { with(|shell| if shell.canvas.said.borrow().is_none() { *shell.canvas.said.borrow_mut() = Some(Vec::new()); wake(shell); }); }

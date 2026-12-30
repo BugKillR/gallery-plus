@@ -54,7 +54,7 @@ struct Work { step: Step, progress: Arc<AtomicU32>, thread: JoinHandle<Result<bo
 
 impl Page {
     pub fn new(installation: Installation, files: Option<&'static [File]>, version: &'static str) -> Page {
-        let option = if files.is_some() { ("Add a shortcut to the desktop", true, installation.belongs_on_desktop()) } else { ("Also delete favorites, albums, pins and settings", true, false) };
+        let option = if files.is_some() { ("Add a shortcut to the desktop", true, installation.belongs_on_desktop()) } else { ("Also delete favorites, albums, people, pins and settings", true, false) };
         let mut page = Page {
             installation, files, version, heading: "", detail: String::new(), main: None, side: "", option, place: false, work: None, closing: None, wish: None, dirty: true,
             zones: Vec::new(), hot: None, down: None, focus: None, by_keys: false,

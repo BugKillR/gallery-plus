@@ -16,20 +16,23 @@ Uygulamanın arayüzü İngilizcedir.
 - Fotoğrafları, RAW dosyalarını ve videoları boyutu, biçimi ve film simülasyonuyla birlikte gün gün gösterir
 - **Favoriler:** Beğendiğiniz her fotoğrafa bir kalp. Kalpler klasörlerin küçük resimlerinde de görünür, hepsi tek sayfada toplanır
 - **Albümler** her klasörden fotoğrafı bir ad altında toplar, örneğin paylaşmak istediklerinizi. Dosyalar yerinde kalır, hiçbir şey kopyalanmaz
-- **Sabitlenmiş klasörler** kenar çubuğunun en üstünde durur
+- **Kişiler:** Fotoğraflarınızdaki insanları yüzlerinden bulur ve telefondaki gibi herkesin fotoğraflarını bir araya toplar. İnternetsiz çalışır, hiçbir şey bilgisayarınızdan çıkmaz
+- **Gizli klasörler** fotoğraflarınızın arasında görünmez, örneğin oyunlara ait resimler
+- **Güvenli klasörler** uygulamada ancak PIN'inizi girince görünür
+- **Sabitlenmiş klasörler** kenar çubuğunun en üstünde durur. **Pinned** (sabitlenenler) başlığına tıklamak listeyi kapatır, açar
 - **Aradaki çizgileri sürükleyerek** kenar çubuğunu ve bilgi panelini genişletip daraltabilirsiniz. Çift tıklama ilk genişliğe döndürür
 - **Klasörler** fotoğrafların üstünde ya da oluşturuldukları günde, fotoğrafların arasında durur. **Folders on top** (klasörler üstte) düğmesiyle seçersiniz, uygulama bunu hatırlar. İçinde hiç fotoğraf ya da video olmayan klasörler burada görünmez, yalnızca kenar çubuğunda durur
 - **Videolar** uygulamanın içinde oynar. Ses ayarı vardır ve son seviyeyi hatırlar
 - Fotoğraf ve videoları 90 derece sağa ya da sola **döndürür**, dosyaları değiştirmez
 - Taşır, kopyalar, yeniden adlandırır ve siler. JPEG ile RAW dosyası hep birlikte gider. Silinenler Geri Dönüşüm Kutusu'na düşer, Ctrl+Z taşımayı geri alır
 - Fotoğrafları ada ya da film simülasyonuna göre bulur, bütün ayarlarını gösterir: dinamik aralık, gren, beyaz dengesi, ton eğrisi ve diğerleri
-- Göz açıp kapayana kadar açılır. Rust ile yazılmış, yaklaşık 2 MB'lık tek bir dosyadır
+- Göz açıp kapayana kadar açılır. Rust ile yazılmıştır; uygulama yaklaşık 3 MB, yüzleri tanıyan kısım 39 MB yer kaplar
 
 ## Kurulum
 
 Windows 11 yüklü bir bilgisayar gerekir. Windows 10'da da (2004 ve sonrası) çalışması beklenir ama denenmedi.
 
-1. **[Kurulumu indirin](../../releases/latest/download/GalleryPlusSetup.exe)**. GalleryPlusSetup adında tek bir dosyadır, yaklaşık 3,5 MB.
+1. **[Kurulumu indirin](../../releases/latest/download/GalleryPlusSetup.exe)**. GalleryPlusSetup adında tek bir dosyadır, yaklaşık 40 MB.
 2. Dosyayı tarayıcınızın indirilenler listesinden ya da **İndirilenler** klasöründen açın.
 3. **Install** (kur) düğmesine basın. Masaüstünde kısayol istemiyorsanız önce kutudaki işareti kaldırın.
    Önerilen klasör çoğu kişi için uygundur. Başka bir yere, örneğin başka bir diske kurmak isterseniz önce **Change** (değiştir) düğmesine basın.
@@ -69,7 +72,7 @@ Yalnızca bu sayfadan indirdiyseniz devam edin.
 - **Favorileriniz ve albümleriniz kalır.** Uygulamadan ayrı bir yerde saklanırlar ve hiçbir güncelleme onlara dokunmaz.
 - **Başka bir klasöre taşımak için** kurulumu açın, **Change** ile klasörü seçip **Move** (taşı) düğmesine basın.
 - **Kaldırmak için** Windows'ta **Ayarlar > Uygulamalar > Yüklü uygulamalar** sayfasını açıp Gallery+'ı bulun. Fotoğraf ve videolarınız
-  kalır. Silinmesi için kutuyu işaretlemediğiniz sürece favorileriniz ve albümleriniz de kalır.
+  kalır. Silinmesi için kutuyu işaretlemediğiniz sürece favorileriniz, albümleriniz ve kişileriniz gibi uygulamanın hatırladıkları da kalır.
 
 ## Favoriler
 
@@ -99,6 +102,41 @@ Albüm, yalnızca Gallery+'ta var olan bir klasördür. Hangi fotoğrafların bi
 - Albümlerin sırasını değiştirmek için albümü kenar çubuğunda yukarı ya da aşağı sürükleyin.
 - Bir albümü yeniden adlandırmak ya da silmek için ona sağ tıklayın. Fotoğraflar yerinde kalır.
 - Kalpler gibi albümler de yeniden adlandırdığınız ya da taşıdığınız fotoğrafları izler. Favorilerin yanındaki `albums` klasöründe, kendi yedekleriyle saklanırlar.
+
+## Kişiler
+
+Kenar çubuğunda favorilerin hemen altındaki **People** (kişiler) sayfasını açıp **Find people** (kişileri bul) düğmesine basın. Uygulama Resimler, Masaüstü ve İndirilenler
+klasörlerindeki, sabitlediğiniz klasörlerdeki ve açık olan klasördeki fotoğraflara bakar. İlk sefer biraz sürer, bu sırada uygulamayı kullanmaya devam edebilirsiniz. Sonra yalnızca yeni fotoğraflara bakar.
+
+- En az 3 fotoğrafta olan herkes burada görünür. Bir kişinin bütün fotoğraflarını görmek için ona çift tıklayın, **Add a name** (ad ekle) ile adını yazın.
+- Herkes, içinde bulunduğu en yeni fotoğrafla görünür. Başka birini seçmek için kişinin fotoğrafları arasında ona sağ tıklayıp **Change cover image** (kapak resmini değiştir) seçeneğine basın.
+  Sonra resmi yuvarlağın içinde sürükleyip yerleştirin, kaydırıcıyla ya da fare tekerleğiyle yakınlaştırın.
+- Aynı kişi iki kez görünüyorsa ikisine de aynı adı verin. Uygulama sorar ve ikisini birleştirir.
+- Bir fotoğraf yanlış kişideyse ona sağ tıklayıp **Not this person** (bu kişi değil) seçeneğine basın.
+- Birini görmek istemiyorsanız ona sağ tıklayıp **Hide this person** (bu kişiyi gizle) seçeneğine basın. **Folders** (klasörler) düğmesi onu yeniden gösterir.
+- Hangi klasörlere bakılacağını da **Folders** düğmesiyle seçersiniz. Uygulamaya bütün kişileri unutturmak da oradadır.
+- Yandan görünen, karanlıkta kalan ya da çok küçük yüzler atlanabilir veya karışabilir.
+
+Yüzler bilgisayarınızda, internet olmadan bulunur ve tanınır. Uygulamanın yüzler hakkında bildikleri favorilerin yanındaki `people.json` ve `faces.bin` dosyalarında durur, hiçbir yere gönderilmez.
+
+## Klasörleri gizlemek
+
+İki yolu vardır, ikisi de klasöre sağ tıklayınca çıkar. Dosyalar her zaman yerinde kalır.
+
+| | Hide (gizle) | Add to secure folders (güvenli klasörlere ekle) |
+| --- | --- | --- |
+| Ne için | Yalnızca ayak altında dolaşan klasörler, örneğin bir oyunun resimleri | Başkalarının karşısına çıkmaması gereken fotoğraflar |
+| Kenar çubuğunda | Yerinde kalır ama soluktur ve açılmaz | Görünmez. Hepsi **Secure folders** (güvenli klasörler) sayfasında, PIN'inizin arkasındadır |
+| Fotoğrafların arasında, **With subfolders** görünümünde, favorilerde, albümlerde ve kişilerde | İçindekilerle birlikte görünmez | İçindekilerle birlikte görünmez |
+| Geri getirmek için | Kenar çubuğunda sağ tıklayıp **Unhide** (göster) | **Secure folders** sayfasında sağ tıklayıp **Take out of secure folders** (güvenli klasörlerden çıkar) |
+
+4 ile 12 rakam arasındaki PIN'i ilk güvenli klasörünüzle birlikte siz seçersiniz. Güvenli bir klasör açık olduğu sürece yeniden sorulmaz.
+Klasörden çıktıktan, pencereyi simge durumuna küçülttükten ya da uygulamayı kapattıktan sonra da 2 dakika boyunca PIN'siz dönebilirsiniz. **Lock** (kilitle) düğmesi hemen kilitler.
+
+**PIN klasörleri Gallery+'ta gizler, dosyaları kilitlemez.** Windows hesabınızı kullanan herkes onları Dosya Gezgini'nde ya da başka bir programda yine açabilir.
+Başka hiç kimsenin görmemesi gereken fotoğraflar için onları şifreleyen bir program kullanın.
+
+PIN'i unutursanız uygulamayı kapatıp `%LOCALAPPDATA%\GalleryPlus` klasöründeki `secure.json` dosyasını silin. Güvenli klasörleriniz yeniden normal klasör olur ve yeni bir PIN seçebilirsiniz.
 
 ## Yakından bakın
 
@@ -134,7 +172,7 @@ Albüm, yalnızca Gallery+'ta var olan bir klasördür. Hangi fotoğrafların bi
 | Ctrl+F | Ada ya da film simülasyonuna göre arar |
 | Ctrl+Shift+N | Yeni klasör |
 | Alt+Sol, Alt+Sağ, Alt+Yukarı | Geri, ileri, bir üst klasör |
-| Sağ tıklama | Fotoğraf ya da klasörle yapılabilecek her şey. Klasörler de buradan sabitlenir |
+| Sağ tıklama | Fotoğraf ya da klasörle yapılabilecek her şey. Klasörler de buradan sabitlenir ve gizlenir |
 | Sürükleme | Fotoğrafları klasöre taşır, Ctrl ile kopyalar. Albümün üstüne bırakılanlar albüme eklenir. Başka programlara da sürüklenebilir |
 
 ## Bir şey çalışmazsa
@@ -143,14 +181,14 @@ Albüm, yalnızca Gallery+'ta var olan bir klasördür. Hangi fotoğrafların bi
 | --- | --- |
 | "Windows can't play this video here" | Microsoft Store'dan *HEVC Video Uzantıları*'nı kurun. Windows bunu yeni kameraların videoları için ister |
 | Bir HEIF ya da RAW fotoğrafın resmi yok | Microsoft Store'dan *HEIF Image Extensions* ya da *Raw Image Extension* uygulamasını kurun |
-| Bir favori ya da albümdeki bir fotoğraf görünmüyor | Bağlı olmayan bir diskte olabilir. Disk bağlanınca geri gelir |
+| Bir favori ya da albümdeki bir fotoğraf görünmüyor | Bağlı olmayan bir diskte olabilir. Disk bağlanınca geri gelir. Gizli ve güvenli klasörlerdeki fotoğraflar da burada görünmez |
 
 Uygulama sorunları `%LOCALAPPDATA%\GalleryPlus\log.txt` dosyasına yazar. Bunu bir bildirime eklemeden önce içine göz atın.
 
 ## Gizlilik
 
 Hesap yok, reklam yok, izleme yok. Uygulama açılırken GitHub'a bir kez yeni sürüm olup olmadığını sorar ve yalnızca siz isterseniz indirir.
-GitHub'a yalnızca kendi adını ve sürümünü söyler, sizin ya da fotoğraflarınız hakkında hiçbir şey göndermez. İnterneti başka hiçbir şey için kullanmaz, hatırladığı her şey bilgisayarınızdaki o tek klasörde kalır.
+GitHub'a yalnızca kendi adını ve sürümünü söyler, sizin ya da fotoğraflarınız hakkında hiçbir şey göndermez. İnterneti başka hiçbir şey için, yüzleri tanımak için bile kullanmaz. Hatırladığı her şey bilgisayarınızdaki o tek klasörde kalır.
 
 ## Kendiniz derleyin
 

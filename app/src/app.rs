@@ -1,11 +1,15 @@
 //! Where the window is, what it lists, and the photo or folder that is chosen. Knows nothing of Windows' window itself, so the checks can use it alone.
 
+use crate::covers::Cutting;
 use crate::data::{DETAILS, Data, SIDE, Sort, TileSize, within};
 use crate::desk::{Desk, Message, Post, SmallKey, Task, Watch};
+use crate::hiding::PinStep;
 use crate::input::{Auto, Grab, Menu};
 use crate::large::LargeView;
 use crate::media::{self, FolderEntry, Glance, Kind, Listing, MediaFile, Shot, is_same, key, name_of, parent};
 use crate::meta::Info;
+use crate::people::Who;
+use crate::persons::{Finding, Person, id_of};
 use crate::pictures::Shape;
 use crate::time::{self, Moment, Ticks};
 use crate::tree::Tree;
@@ -17,7 +21,7 @@ use kit::ui::Zone;
 use kit::windows::Win32::Foundation::HWND;
 use kit::windows::Win32::UI::Shell::{FOLDERID_Pictures, FOLDERID_Profile};
 use kit::windows::core::HSTRING;
-use kit::{Picture, Pixels, Rect};
+use kit::{Icon, Picture, Pixels, Rect};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
@@ -25,19 +29,27 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Scope { Folder, Deep, Favorites, Album(u64) }
+pub enum Scope {
+    Folder, Deep, Favorites, Album(u64),
+    /// Everybody who was found in the photos, and the photos of one of them.
+    People, Person(u32),
+    /// The folders that only the PIN opens.
+    Secure,
+    /// Nothing at all, until somebody chooses something in the side bar.
+    Nothing,
+}
 
 impl Scope {
     /// Photos from anywhere, rather than those of the open folder.
-    pub fn is_gathered(self) -> bool { matches!(self, Scope::Favorites | Scope::Album(_)) }
+    pub fn is_gathered(self) -> bool { !matches!(self, Scope::Folder | Scope::Deep) }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Show { All, Photos, Raw, Videos, Favorites }
 
-/// Anything on the sheet, by its place in the lists of folders and photos.
+/// Anything on the sheet, by its place in the lists of folders, photos and people.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Tile { Folder(usize), Photo(usize) }
+pub enum Tile { Folder(usize), Photo(usize), Person(usize) }
 
 /// The parts of the window that scroll.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -50,13 +62,14 @@ pub enum Edge { Side, Details }
 /// Everything in the window that can be pointed at.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Act {
-    Back, Forward, Up, Crumb(usize), Scope(Scope), ChooseFolder, Albums, NewAlbum, Node(u32), Expand(u32),
+    Back, Forward, Up, Crumb(usize), Scope(Scope), ChooseFolder, Albums, NewAlbum, Pinned, Node(u32), Expand(u32),
+    FindPeople, PeopleFolders, NamePerson(usize), Name, Lock, ChangePin,
     Forget, NewFolder, SelectAll, Search, Reload, Show(Show), Sort(Sort), Size(TileSize), FoldersOnTop,
     Sheet, Tile(Tile), Tick(usize), Love(usize), Select(usize), Unselect(usize),
     Favorite, AddToAlbum, TakeOut, Clear, MoveTo, CopyTo, Delete, ProgressButton, Undo,
     InfoPicture, InfoHeart, InfoTurn(u8), ViewLarge, CopyRecipe, Reveal,
     Stage, Previous, Next, CloseLarge, Full, Slides, LargeHeart, Turn(u8), LargeSelect, Play, FilmBar, FilmButton, Seek, Mute, Volume,
-    Update, AskPage, AskMain, AskSide, AskField, MenuPage, Menu(usize), Thumb(Pane), Track(Pane), Pane(Pane), Edge(Edge),
+    Update, AskPage, AskMain, AskSide, AskField, Cutout, CutZoom, CutCenter, MenuPage, Menu(usize), Thumb(Pane), Track(Pane), Pane(Pane), Edge(Edge),
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -144,7 +157,7 @@ pub enum Line {
 }
 
 #[derive(Clone, PartialEq, Debug)]
-struct Spot { folder: String, scope: Scope, at: Option<String> }
+pub struct Spot { pub folder: String, pub scope: Scope, pub at: Option<String> }
 
 /// What the bar at the bottom shows.
 pub enum Bar { Choose, Working { text: String, part: Option<f32> }, Said { text: String, undo: bool } }
@@ -156,9 +169,11 @@ pub enum Undo {
     Moves(Vec<crate::data::Move>),
     /// Photos that were put into an album or taken out of it.
     Album { id: u64, shots: Vec<Shot>, put: bool },
+    /// Who is in which photo, and a folder that was hidden.
+    People(crate::people::Change), Hidden(String),
 }
 
-pub enum AskFor { Rename { files: Vec<String>, folder: bool }, NewFolder, NewAlbum { shots: Vec<Shot> }, RenameAlbum(u64), DeleteAlbum(u64), Delete { paths: Vec<String>, what: String, folder: Option<String> }, Update }
+pub enum AskFor { Rename { files: Vec<String>, folder: bool }, NewFolder, NewAlbum { shots: Vec<Shot> }, RenameAlbum(u64), DeleteAlbum(u64), Delete { paths: Vec<String>, what: String, folder: Option<String> }, NamePerson(Who), Cover(Who), JoinPeople { from: Who, into: Who }, ForgetPeople, Pin(PinStep), Update }
 
 /// A question in the window itself, sometimes with a line to type in.
 pub struct Ask {
@@ -168,16 +183,18 @@ pub struct Ask {
     pub field: Option<Edit>, pub wrong: Option<String>,
     /// How much of a download is done, from 0 to 1.
     pub part: Option<f32>, pub about: AskFor,
+    /// The photo to place in a circle.
+    pub cutting: Option<Cutting>,
 }
 
 impl Ask { pub fn progress(&self) -> String { self.part.map(|part| format!("Downloading, {:.0}%", part * 100.0)).unwrap_or_default() } }
 
 /// What has to wait until the window has finished what it is doing, because it takes over for a while.
 #[derive(Debug, PartialEq)]
-pub enum AfterEvent { ChooseFolder, SendTo { shots: Vec<Vec<String>>, moving: bool }, Drag { paths: Vec<String>, may_move: bool }, Open(String), Update(String), ChooseApp }
+pub enum AfterEvent { ChooseFolder, SendTo { shots: Vec<Vec<String>>, moving: bool }, Drag { paths: Vec<String>, may_move: bool }, Open(String), Update(String), ChooseApp, ChoosePeople }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Timer { Search, Watch, Preload, Sharpen, Blink, Tip, Hold, Slides, Rest, Tape }
+pub enum Timer { Search, Watch, Preload, Sharpen, Blink, Tip, Hold, Slides, Rest, Tape, Lock }
 
 /// Whether this is a photo or a video that is there.
 pub fn is_photo(path: &str) -> bool { media::kind_of(name_of(path)) != Kind::None && media::is_file(path) }
@@ -226,7 +243,7 @@ pub struct App {
     // Where it is
     pub folder: String,
     pub scope: Scope,
-    back: Vec<Spot>,
+    pub back: Vec<Spot>,
     forward: Vec<Spot>,
     pub visit: u64,
     listing: u64,
@@ -247,6 +264,10 @@ pub struct App {
     pub made: HashSet<String>,
     pub photos: Vec<Photo>,
     photo_at: HashMap<u32, usize>,
+    pub persons: Vec<Person>,
+    pub finding: Finding,
+    /// The PIN was entered, and nobody left yet.
+    pub unlocked: bool,
     pub tiles: Vec<Tile>,
     /// How many folders are kept above everything else. There are none if they are among the photos.
     pub folder_tiles: usize,
@@ -294,6 +315,8 @@ pub struct App {
     /// The photo that Windows was asked to open, until it is on screen, and the folder it is in.
     opened: Option<String>,
     visited: Option<String>,
+    /// Where closing that photo leads. Nowhere as soon as somebody goes to another place from there.
+    before: Option<Spot>,
     /// Only the photo is shown, on the whole screen, and the mouse was still for so long that not even the buttons are.
     pub full: bool,
     pub quiet: bool,
@@ -306,42 +329,60 @@ pub struct App {
 
 impl App {
     pub fn new(data: Data, post: Post) -> App {
-        let hearts = data.favorites.count();
+        let hearts = data.favorites.count(&data.veil);
         App {
             desk: Desk::open(post.clone(), data.favorites.clone()), large: LargeView::new(), tree: Tree::default(),
             data, post, window: HWND::default(), after: Vec::new(), dirty: true, moving: false, lively: kit::system::moves(), timers: Vec::new(), frame: 0, drawn: Instant::now(),
             folder: String::new(), scope: Scope::Folder, back: Vec::new(), forward: Vec::new(), visit: 0, listing: 0, cancel: Default::default(), at: None, watch: None,
             listed: false, detail: String::new(), trouble: None, missing: 0, space: None,
-            ids: 0, folders: Vec::new(), made: HashSet::new(), photos: Vec::new(), photo_at: HashMap::new(), tiles: Vec::new(), folder_tiles: 0, rows: Vec::new(), columns: 1, show: Show::All, search: Edit::new(200),
+            ids: 0, folders: Vec::new(), made: HashSet::new(), photos: Vec::new(), photo_at: HashMap::new(), persons: Vec::new(), finding: Finding::default(), unlocked: false, tiles: Vec::new(), folder_tiles: 0, rows: Vec::new(), columns: 1, show: Show::All, search: Edit::new(200),
             current: None, reveal: None, fresh: Vec::new(), info_small: Default::default(), hearts,
             job: None, job_count: (0, false), bar: Bar::Choose, undo: Undo::Nothing, ask: None, update: None, fetching: None, source: Source::default(), copied: None, recycle: Arc::new(|paths, owner| crate::shell::recycle(paths, owner)),
             zones: Vec::new(), mouse: None, hot: None, down: None, grab: None, focus: Focus::Sheet, menu: None, auto: None, target: None, tip: None, blink: true, pops: Vec::new(),
-            highlight: Glide::at(0.0), scrolls: Default::default(), opened: None, visited: None, full: false, quiet: false, slides: false, narrow: false, wide: 0.0,
+            highlight: Glide::at(0.0), scrolls: Default::default(), opened: None, visited: None, before: None, full: false, quiet: false, slides: false, narrow: false, wide: 0.0,
         }
     }
 
-    /// Opens the folder asked for, otherwise the one from last time, otherwise the pictures.
-    /// Begins with a folder, or with a photo that Windows was asked to open.
+    /// Begins with a photo that Windows was asked to open, or with a folder: the one asked for, otherwise the one from last time, otherwise the pictures.
     pub fn start(&mut self, place: Option<String>) {
         self.read_roots();
+        self.find_open();
         if place.as_deref().is_some_and(|photo| self.open_photo(photo)) { return; }
         let known = |id| kit::system::known_folder(id).map(|path| path.to_string_lossy().into_owned());
+        // One that needs the PIN is asked for once there is something behind the question.
+        let secure = place.clone().filter(|folder| media::is_folder(folder) && self.data.veil.secures(folder));
         let choices = [place, self.data.last_folder.clone(), known(&FOLDERID_Pictures), known(&FOLDERID_Profile)];
-        let folder = choices.into_iter().flatten().find(|choice| media::is_folder(choice)).unwrap_or("C:\\".into());
+        let folder = choices.into_iter().flatten().find(|choice| media::is_folder(choice) && !self.data.veil.secures(choice)).unwrap_or("C:\\".into());
         self.open_folder(&folder, None);
+        if let Some(secure) = secure { self.open_folder(&secure, None); }
     }
 
-    /// Shows a photo that Windows was asked to open, as if it had been opened from its folder here.
+    /// Shows a photo that Windows was asked to open, as if it had been opened from its folder here. Closing it leads back to what was
+    /// here before. If that was nothing, the user chooses what to see next.
     /// False if it isn't one, or if somebody is in the middle of something.
     pub fn open_photo(&mut self, photo: &str) -> bool {
         let Some(folder) = parent(photo).filter(|_| is_photo(photo)) else { return false };
         if self.ask.is_some() || self.job.is_some() || self.photos.iter().any(|photo| photo.selected) { return false; }
         self.remember_folder();
         self.close_menu();
-        self.close_large();
-        self.open_folder(folder, Some(photo.to_owned()));
-        (self.opened, self.visited) = (Some(photo.to_owned()), Some(self.folder.clone()));
+        let visiting = self.before.take();
+        let first = visiting.is_none();
+        let before = visiting.unwrap_or_else(|| if self.folder.is_empty() || self.scope == Scope::Nothing { Spot { folder: folder.to_owned(), scope: Scope::Nothing, at: None } } else { self.here() });
+        // Whoever found it on the disk may see it, even if its folder is a secure one.
+        self.go_on(Spot { folder: folder.to_owned(), scope: Scope::Folder, at: Some(photo.to_owned()) }, first);
+        (self.opened, self.visited, self.before) = (Some(photo.to_owned()), Some(self.folder.clone()), Some(before));
         true
+    }
+
+    /// The user is done with the photo on screen.
+    pub fn put_away(&mut self) {
+        let before = self.before.take();
+        self.close_large();
+        // What was ticked meanwhile is still there to work with.
+        let Some(before) = before.filter(|_| !self.photos.iter().any(|photo| photo.selected)) else { return };
+        let same = |spot: &Spot, folder: &str, scope: Scope| spot.scope == scope && is_same(&spot.folder, folder);
+        if self.back.last().is_some_and(|last| same(last, &before.folder, before.scope)) { self.back.pop(); }
+        if !same(&before, &self.folder, self.scope) { self.go(before, false); }
     }
 
     /// The app only runs because Windows was asked to open a photo.
@@ -350,7 +391,7 @@ impl App {
     /// Looking at a single photo doesn't change where the app begins the next time.
     fn remember_folder(&mut self) {
         let only_visited = self.visited.as_deref().is_some_and(|visited| is_same(visited, &self.folder));
-        if !self.folder.is_empty() && !only_visited { self.data.last_folder = Some(self.folder.clone()); self.data.save_settings(); }
+        if !self.folder.is_empty() && !only_visited && !self.data.veil.secures(&self.folder) { self.data.last_folder = Some(self.folder.clone()); self.data.save_settings(); }
     }
 
     pub fn id(&mut self) -> u32 { self.ids += 1; self.ids }
@@ -364,6 +405,7 @@ impl App {
 
     pub fn cancel(&mut self, timer: Timer) { self.timers.retain(|(other, _)| *other != timer); }
     pub fn is_set(&self, timer: Timer) -> bool { self.timers.iter().any(|(other, _)| *other == timer) }
+    pub fn time_until(&self, timer: Timer) -> Option<u64> { self.timers.iter().find(|(other, _)| *other == timer).map(|(_, at)| at.saturating_duration_since(Instant::now()).as_millis() as u64) }
     pub fn next_timer(&self) -> Option<Instant> { self.timers.iter().map(|(_, at)| *at).min() }
 
     /// Does what is due.
@@ -381,6 +423,7 @@ impl App {
                 Timer::Tip => self.show_tip(),
                 Timer::Slides => self.next_slide(),
                 Timer::Rest => self.rest(),
+                Timer::Lock => self.lock(),
                 Timer::Hold | Timer::Tape => {}
             }
             self.dirty = true;
@@ -412,6 +455,8 @@ impl App {
                 Message::Undone { back, of } => self.undone(back, of),
                 Message::Gathered(album, shots) => self.put_into(album, shots),
                 Message::Recycled { gone, of, what, folder } => self.recycled(gone, of, &what, folder),
+                Message::Cutting(id, pixels) => self.take_cutting(id, pixels),
+                Message::Faces(which, at) => self.take_faces(which, at),
                 Message::Film(film, news) => self.take_film(film, news),
                 Message::Newest(newest) => self.take_newest(newest),
                 Message::FetchedPart(which, part) => self.take_part(which, part),
@@ -423,7 +468,7 @@ impl App {
 
     // ---- Going places ----
 
-    fn here(&self) -> Spot { Spot { folder: self.folder.clone(), scope: self.scope, at: self.current_path().map(str::to_owned) } }
+    pub fn here(&self) -> Spot { Spot { folder: self.folder.clone(), scope: self.scope, at: self.current_path().map(str::to_owned) } }
 
     pub fn open_folder(&mut self, folder: &str, at: Option<String>) {
         let folder = if folder.len() > 3 { folder.trim_end_matches('\\') } else { folder }.to_owned();
@@ -434,18 +479,35 @@ impl App {
 
     pub fn can_go_back(&self) -> bool { !self.back.is_empty() }
     pub fn can_go_forward(&self) -> bool { !self.forward.is_empty() }
-    pub fn can_go_up(&self) -> bool { !self.scope.is_gathered() && parent(&self.folder).is_some() }
+    pub fn can_go_up(&self) -> bool { match self.scope { Scope::Person(_) => true, Scope::Folder | Scope::Deep => parent(&self.folder).is_some() || self.is_secure_root(), _ => false } }
+    pub fn ways(&mut self) -> [&mut Vec<Spot>; 2] { [&mut self.back, &mut self.forward] }
 
     pub fn go_back(&mut self) { if let Some(to) = self.back.pop() { let here = self.here(); self.forward.push(here); self.go(to, false); } }
     pub fn go_forward(&mut self) { if let Some(to) = self.forward.pop() { let here = self.here(); self.back.push(here); self.go(to, false); } }
-    pub fn go_up(&mut self) { if self.can_go_up() { let folder = self.folder.clone(); self.open_folder(parent(&folder).unwrap_or(&folder), Some(folder.clone())); } }
+    pub fn go_up(&mut self) {
+        if !self.can_go_up() { return; }
+        let folder = self.folder.clone();
+        match self.scope {
+            Scope::Person(who) => self.go(Spot { folder, scope: Scope::People, at: Some(id_of(who)) }, true),
+            // Where it is on the disk is nobody's business.
+            _ if self.is_secure_root() => self.go(Spot { at: Some(folder.clone()), folder, scope: Scope::Secure }, true),
+            _ => self.open_folder(parent(&folder).unwrap_or(&folder), Some(folder.clone())),
+        }
+    }
 
-    fn go(&mut self, mut to: Spot, remember: bool) {
+    /// Goes somewhere else, but asks for the PIN first where one is needed.
+    pub fn go(&mut self, to: Spot, remember: bool) { if self.is_behind_pin(&to) { self.ask_pin(PinStep::Open(to, remember)); } else { self.go_on(to, remember); } }
+
+    pub fn go_on(&mut self, mut to: Spot, remember: bool) {
         self.data.read_albums();
+        if let Scope::Person(who) = to.scope { let now = self.data.people.now(who); to.scope = if self.data.people.is_there(now) { Scope::Person(now) } else { Scope::People }; }
         // Deleted in the meantime, in another window.
         if let Scope::Album(id) = to.scope && self.data.album(id).is_none() { to.scope = Scope::Folder; }
-        if remember && !self.folder.is_empty() && (&to.folder, to.scope) != (&self.folder, self.scope) { let here = self.here(); self.back.push(here); self.forward.clear(); }
+        if remember && !self.folder.is_empty() && self.scope != Scope::Nothing && (&to.folder, to.scope) != (&self.folder, self.scope) { let here = self.here(); self.back.push(here); self.forward.clear(); }
+        // Whoever goes on to the folder of a photo that Windows opened wants to be there.
+        if self.scope == Scope::Nothing && !to.scope.is_gathered() { self.visited = None; }
         self.close_large();
+        self.before = None;
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Default::default();
         self.visit += 1;
@@ -454,6 +516,7 @@ impl App {
         self.folders.clear();
         self.photos.clear();
         self.photo_at.clear();
+        self.persons.clear();
         self.tiles.clear();
         self.rows.clear();
         self.folder_tiles = 0;
@@ -477,10 +540,12 @@ impl App {
             }
         }
         self.focus = Focus::Sheet;
+        self.mind_secure(true);
         self.detail = "Looking for photos".into();
         // Most folders are there at once. Until then the window keeps what it showed, instead of being empty for a moment.
         self.set(Timer::Hold, 90);
         self.list(to.at);
+        if self.scope == Scope::People { self.find_people(); }
         self.reveal_in_tree();
         self.ask_space();
         self.dirty = true;
@@ -496,7 +561,7 @@ impl App {
     pub fn is_holding(&self) -> bool { self.is_set(Timer::Hold) }
 
     fn move_highlight(&mut self) {
-        let to = match self.scope { Scope::Folder => 0.0, Scope::Deep => 1.0, Scope::Favorites => 2.0, Scope::Album(_) => return };
+        let Some(to) = self.row() else { return };
         if self.highlight.to != to { let from = self.highlight.now(); self.highlight.go(from, to, if self.lively { 220 } else { 0 }); }
     }
 
@@ -522,16 +587,21 @@ impl App {
         if at.is_some() { self.at = at; }
         self.listing += 1;
         let (listing, folder, scope, cancel, post) = (self.listing, self.folder.clone(), self.scope, self.cancel.clone(), self.post.clone());
-        let (marks, gathered) = (self.data.all_marks(), self.gathered());
+        let (marks, gathered, people) = (self.data.all_marks(), self.gathered(), self.data.people.clone());
+        let (sight, veil, secure) = (self.sight(), self.data.veil.clone(), if self.unlocked { self.data.vault.folders.clone() } else { Vec::new() });
         std::thread::spawn(move || {
             let found = match scope {
-                Scope::Folder => media::list(&folder).map(|mut found| {
+                Scope::Folder => media::list(&folder, &sight).map(|mut found| {
                     // Nearly always done at once. What takes longer is found out when its tile is drawn.
-                    found.holds = media::which_hold(&found.folders, &cancel, Duration::from_millis(400), 8);
+                    found.holds = media::which_hold(&found.folders, &sight, &cancel, Duration::from_millis(400), 8);
                     found
                 }),
-                Scope::Deep => { let tell = post.clone(); media::list_deep(&folder, &cancel, &|files| tell.send(Message::Counting(listing, files))) }
-                Scope::Favorites | Scope::Album(_) => Ok(media::list_marked(&gathered, &cancel)),
+                Scope::Deep => { let tell = post.clone(); media::list_deep(&folder, &sight, &cancel, &|files| tell.send(Message::Counting(listing, files))) }
+                Scope::Favorites | Scope::Album(_) => Ok(media::list_marked(&gathered, &veil, &cancel)),
+                Scope::People => { people.look_again(); Ok(Listing { people: people.shown(&veil), ..Default::default() }) }
+                Scope::Person(who) => Ok(Listing { shots: media::shots_of(&people.photos_of(who, &veil)), ..Default::default() }),
+                Scope::Secure => Ok(media::list_these(&secure)),
+                Scope::Nothing => Ok(Listing::default()),
             };
             if cancel.load(Ordering::Relaxed) { return; }
             if let Ok(found) = &found { for marks in marks { marks.recognize(&found.shots); } }
@@ -559,7 +629,20 @@ impl App {
         (self.listed, self.missing, self.trouble) = (true, found.missing, None);
         let was = self.current_path().map(str::to_owned);
         let place = self.current.and_then(|tile| self.place_of(tile));
-        let show_place = self.scope != Scope::Folder;
+        let (show_place, sight) = (self.scope != Scope::Folder, self.sight());
+
+        // Everybody stays where they are, but at the end of a search those in the most photos come first.
+        let stay = self.finding.sorted || self.finding.stop.is_some();
+        if self.scope == Scope::People && !stay { self.finding.sorted = true; }
+        let places: HashMap<u32, usize> = self.persons.iter().filter(|_| stay).enumerate().map(|(i, one)| (one.shown.who, i)).collect();
+        let mut before: HashMap<u32, Person> = std::mem::take(&mut self.persons).into_iter().map(|one| (one.shown.who, one)).collect();
+        self.persons = found.people.into_iter().map(|shown| match before.remove(&shown.who) {
+            // The old picture stays until there is one of the new face.
+            Some(mut one) => { if one.shown.cover != shown.cover { one.small.shape = None; } one.shown = shown; one }
+            None => Person::new(shown),
+        }).collect();
+        if self.scope == Scope::People && !self.persons.iter().any(|one| one.shown.hidden) { self.finding.all = false; }
+        self.persons.sort_by_key(|one| places.get(&one.shown.who).copied().unwrap_or(usize::MAX));
 
         let mut before: HashMap<String, Photo> = std::mem::take(&mut self.photos).into_iter().map(|photo| (key(photo.path()), photo)).collect();
         let mut photos = Vec::with_capacity(found.shots.len());
@@ -583,7 +666,7 @@ impl App {
         for (entry, holds) in found.folders.into_iter().zip(found.holds.into_iter().chain(std::iter::repeat(None))) {
             let mut folder = match before.remove(&key(&entry.path)) {
                 Some(known) if known.entry == entry => known,
-                _ => Folder { id: self.id(), hearts: self.data.favorites.count_in(&entry.path), entry, glance: None, closed: false, minis: Vec::new(), bare: false },
+                _ => Folder { id: self.id(), hearts: self.data.favorites.count_in(&entry.path, &sight), entry, glance: None, closed: false, minis: Vec::new(), bare: false },
             };
             if let Some(holds) = holds {
                 // Something arrived deep inside, so what was seen before no longer counts.
@@ -600,10 +683,11 @@ impl App {
         let next = at.as_deref().and_then(|at| self.tiles.iter().copied().find(|&tile| match tile {
             // The RAW file of a photo stands for the photo, too.
             Tile::Photo(i) => self.photos[i].files.iter().any(|file| is_same(&file.path, at)),
-            Tile::Folder(_) => is_same(self.path_of(tile), at),
+            Tile::Folder(_) | Tile::Person(_) => is_same(self.path_of(tile), at),
         }));
         let next = next.or_else(|| self.tiles.get(place?.min(self.tiles.len().checked_sub(1)?)).copied());
-        match next.or_else(|| self.first_tile()) {
+        // Nobody is singled out among the people before the user does it.
+        match next.or_else(|| self.first_tile().filter(|_| self.scope != Scope::People)) {
             None => self.leave(),
             // Still the same photo, so nothing moves and nothing closes.
             Some(next) if was.as_deref().is_some_and(|was| is_same(was, self.path_of(next))) => { self.current = Some(next); self.set(Timer::Preload, 1); }
@@ -612,7 +696,7 @@ impl App {
         if self.large.open && !matches!(self.current, Some(Tile::Photo(_))) { self.close_large(); }
         if let Some(opened) = self.opened.take() {
             if self.chosen().is_some_and(|i| self.photos[i].files.iter().any(|file| is_same(&file.path, &opened))) { self.show_large(); }
-            else { self.finish(format!("{} can't be shown, because it is hidden.", name_of(&opened)), false); }
+            else { self.before = None; self.finish(format!("{} can't be shown, because it is hidden.", name_of(&opened)), false); }
         }
         let known: Vec<_> = self.photos.iter().filter(|photo| photo.info.is_none() && !photo.looked).take(5000).map(|photo| (photo.id, photo.main().clone())).collect();
         self.desk.later(known.into_iter());
@@ -623,11 +707,14 @@ impl App {
 
     pub fn describe(&mut self) {
         // Among the favorites, every photo is one.
+        if self.scope == Scope::Nothing { return self.detail.clear(); }
+        if self.scope == Scope::People { return self.detail = if self.finding.on { self.describe_people() } else { String::new() }; }
+        let secure = self.scope == Scope::Secure;
         let everywhere = self.scope == Scope::Favorites;
         let hearts = if everywhere { 0 } else { self.photos.iter().filter(|photo| photo.favorite).count() };
         let some = |number: usize, noun: &str| (number > 0).then(|| count(number, noun));
         self.detail = crate::words::join([
-            Some(count(self.photos.len(), if everywhere { "favorite" } else { "photo" })), some(self.folders.iter().filter(|folder| !folder.bare).count(), "folder"),
+            (!secure).then(|| count(self.photos.len(), if everywhere { "favorite" } else { "photo" })), some(self.folders.iter().filter(|folder| !folder.bare).count(), "folder"),
             (!self.photos.is_empty()).then(|| size(self.photos.iter().map(Photo::bytes).sum())), some(hearts, "favorite"),
             (self.missing > 0).then(|| format!("{} can't be found right now", number(self.missing))),
         ]);
@@ -642,10 +729,11 @@ impl App {
     }
 
     pub fn title(&self) -> String {
-        match self.scope { Scope::Favorites => "Favorites".into(), Scope::Album(id) => self.data.album(id).map_or("Album".into(), |album| album.name.clone()), _ => self.name_of_folder(&self.folder) }
+        match self.scope { Scope::Nothing => String::new(), Scope::Favorites => "Favorites".into(), Scope::People => "People".into(), Scope::Person(who) => self.person_called(who), Scope::Secure => "Secure folders".into(), Scope::Album(id) => self.data.album(id).map_or("Album".into(), |album| album.name.clone()), _ => self.name_of_folder(&self.folder) }
     }
 
     pub fn reload(&mut self) {
+        if self.scope == Scope::People { self.find_people(); }
         self.folders.clear();
         self.tiles.clear();
         self.rows.clear();
@@ -687,14 +775,14 @@ impl App {
 
     // ---- The sheet ----
 
-    pub fn path_of(&self, tile: Tile) -> &str { match tile { Tile::Folder(i) => &self.folders[i].entry.path, Tile::Photo(i) => self.photos[i].path() } }
+    pub fn path_of(&self, tile: Tile) -> &str { match tile { Tile::Folder(i) => &self.folders[i].entry.path, Tile::Photo(i) => self.photos[i].path(), Tile::Person(i) => &self.persons[i].id } }
     pub fn current_path(&self) -> Option<&str> { self.current.map(|tile| self.path_of(tile)) }
     /// The chosen photo, if it is one.
     pub fn chosen(&self) -> Option<usize> { match self.current { Some(Tile::Photo(i)) => Some(i), _ => None } }
     pub fn place_of(&self, tile: Tile) -> Option<usize> { self.tiles.iter().position(|&other| other == tile) }
     pub fn photo_mut(&mut self, id: u32) -> Option<&mut Photo> { let i = *self.photo_at.get(&id)?; self.photos.get_mut(i) }
     /// The photos on the sheet, in its order.
-    pub fn visible(&self) -> impl DoubleEndedIterator<Item = usize> + Clone + '_ { self.tiles.iter().filter_map(|tile| match tile { Tile::Photo(i) => Some(*i), Tile::Folder(_) => None }) }
+    pub fn visible(&self) -> impl DoubleEndedIterator<Item = usize> + Clone + '_ { self.tiles.iter().filter_map(|tile| match tile { Tile::Photo(i) => Some(*i), _ => None }) }
     /// What is chosen if nothing else says so: the first photo, or else the first folder.
     fn first_tile(&self) -> Option<Tile> { self.visible().next().map(Tile::Photo).or(self.tiles.first().copied()) }
 
@@ -711,16 +799,19 @@ impl App {
         let mut seen = vec![false; self.photos.len()];
         for &i in &photos { seen[i] = true; }
 
-        let folders = (0..self.folders.len()).filter(|&i| self.show == Show::All && !self.folders[i].bare && (words.is_empty() || fits(&self.folders[i].entry.name))).map(Tile::Folder);
-        let (mut tiles, mut sorted): (Vec<Tile>, Vec<Tile>) = if self.data.folders_on_top { (folders.collect(), Vec::new()) } else { (Vec::new(), folders.collect()) };
+        let whole = matches!(self.scope, Scope::People | Scope::Secure);
+        let folders = (0..self.folders.len()).filter(|&i| (whole || self.show == Show::All) && !self.folders[i].bare && (words.is_empty() || fits(&self.folders[i].entry.name))).map(Tile::Folder);
+        let (mut tiles, mut sorted): (Vec<Tile>, Vec<Tile>) = if self.data.folders_on_top || whole { (folders.collect(), Vec::new()) } else { (Vec::new(), folders.collect()) };
         self.folder_tiles = tiles.len();
+        tiles.extend((0..self.persons.len()).filter(|&i| { let one = &self.persons[i].shown; (self.finding.all || !one.hidden) && (words.is_empty() || fits(one.name.as_deref().unwrap_or(""))) }).map(Tile::Person));
         sorted.extend(photos.into_iter().map(Tile::Photo));
         // A folder has no size of its own, so by size it comes last.
-        let bytes = |tile: Tile| match tile { Tile::Photo(i) => self.photos[i].bytes(), Tile::Folder(_) => 0 };
+        let bytes = |tile: Tile| match tile { Tile::Photo(i) => self.photos[i].bytes(), _ => 0 };
         if self.data.sort == Sort::Size { sorted.sort_by_key(|&tile| std::cmp::Reverse(bytes(tile))); } else {
             let mut all: Vec<(Tile, Ticks, HSTRING)> = sorted.into_iter().map(|tile| match tile {
                 Tile::Photo(i) => (tile, self.photos[i].files[0].modified, HSTRING::from(self.photos[i].name())),
                 Tile::Folder(i) => (tile, self.folders[i].entry.created, HSTRING::from(&self.folders[i].entry.name)),
+                Tile::Person(_) => (tile, 0, HSTRING::new()),
             }).collect();
             all.sort_by(|a, b| match self.data.sort {
                 Sort::Newest => b.1.cmp(&a.1).then_with(|| media::natural(&b.2, &a.2)),
@@ -745,7 +836,7 @@ impl App {
         let mut y = 0.0;
         let mut add = |h: f32, what: Line| { rows.push(Row { y, h, what }); y += h; };
         let high = self.data.tile.width() * 2.0 / 3.0;
-        let is_folder = |at: usize| matches!(self.tiles[at], Tile::Folder(_));
+        let is_folder = |at: usize| !matches!(self.tiles[at], Tile::Photo(_));
         // Photos have one line more below their picture.
         let strips = |range: Range<usize>, add: &mut dyn FnMut(f32, Line)| for start in range.clone().step_by(self.columns) {
             let strip = start..(start + self.columns).min(range.end);
@@ -755,11 +846,13 @@ impl App {
             add(44.0, Line::Heading { title: "Folders".into(), tiles: 0..self.folder_tiles, group: None });
             strips(0..self.folder_tiles, &mut add);
         }
+        let people = self.scope == Scope::People;
+        if people { add(10.0, Line::Heading { title: String::new(), tiles: 0..0, group: None }); strips(0..self.tiles.len(), &mut add); }
         let all = self.folder_tiles..self.tiles.len();
         // Only photos can be selected.
         let group = |range: &Range<usize>, name| (!range.clone().all(is_folder)).then_some(name);
-        if matches!(self.data.sort, Sort::Newest | Sort::Oldest) {
-            let days: Vec<Moment> = self.tiles.iter().map(|tile| match *tile { Tile::Photo(i) => self.photos[i].taken, Tile::Folder(i) => time::local(self.folders[i].entry.created) }).collect();
+        if people {} else if matches!(self.data.sort, Sort::Newest | Sort::Oldest) {
+            let days: Vec<Moment> = self.tiles.iter().map(|tile| match *tile { Tile::Photo(i) => self.photos[i].taken, Tile::Folder(i) => time::local(self.folders[i].entry.created), Tile::Person(_) => Moment::default() }).collect();
             let mut start = all.start;
             while start < all.end {
                 let of = days[start];
@@ -865,7 +958,7 @@ impl App {
             Ok(glance) => {
                 let (favorites, turns) = (&self.data.favorites, &self.data.turns);
                 self.folders[i].minis = glance.best.iter().map(|file| { let shot = std::slice::from_ref(file); Mini { file: file.clone(), favorite: favorites.contains(shot), turn: turns.turn_of(shot), small: Small::default() } }).collect();
-                let bare = (glance.photos, glance.folders) == (0, 0) && !self.made.contains(&key(&self.folders[i].entry.path));
+                let bare = (glance.photos, glance.folders) == (0, 0) && self.scope != Scope::Secure && !self.made.contains(&key(&self.folders[i].entry.path));
                 self.folders[i].glance = Some(glance);
                 if bare { self.leave_out(i); }
             }
@@ -891,6 +984,7 @@ impl App {
             SmallKey::Photo(id) => self.photo_mut(id).map(|photo| &mut photo.small),
             SmallKey::Info(id) => (self.info_small.0 == id).then_some(&mut self.info_small.1),
             SmallKey::Mini(id, at) => self.folders.iter_mut().find(|folder| folder.id == id)?.minis.get_mut(at as usize).map(|mini| &mut mini.small),
+            SmallKey::Person(who) => self.persons.iter_mut().find(|one| one.shown.who == who).map(|one| &mut one.small),
         }
     }
 
@@ -898,7 +992,7 @@ impl App {
     pub fn forget_old(&mut self) {
         const MOST: usize = 96 << 20;
         let frame = self.frame;
-        let mut all: Vec<(u64, &mut Small)> = self.photos.iter_mut().map(|photo| &mut photo.small).chain(self.folders.iter_mut().flat_map(|folder| &mut folder.minis).map(|mini| &mut mini.small))
+        let mut all: Vec<(u64, &mut Small)> = self.photos.iter_mut().map(|photo| &mut photo.small).chain(self.folders.iter_mut().flat_map(|folder| &mut folder.minis).map(|mini| &mut mini.small)).chain(self.persons.iter_mut().map(|one| &mut one.small))
             .filter(|small| small.picture.is_some()).map(|small| (small.used, small)).collect();
         let bytes = |small: &Small| small.picture.as_ref().map_or(0, Picture::bytes);
         let mut total: usize = all.iter().map(|(_, small)| bytes(small)).sum();
@@ -921,6 +1015,7 @@ impl App {
         self.info_small = Default::default();
         for photo in &mut self.photos { photo.small = Small::default(); }
         for mini in self.folders.iter_mut().flat_map(|folder| &mut folder.minis) { mini.small = Small::default(); }
+        for one in &mut self.persons { one.small = Small::default(); }
         self.want_large();
     }
 
@@ -949,9 +1044,10 @@ impl App {
     }
 
     pub fn count_hearts(&mut self) {
-        self.hearts = self.data.favorites.count();
-        for folder in &mut self.folders { folder.hearts = self.data.favorites.count_in(&folder.entry.path); }
-        self.tree.count_hearts(&self.data.favorites);
+        let sight = self.sight();
+        self.hearts = self.data.favorites.count(&self.data.veil);
+        for folder in &mut self.folders { folder.hearts = self.data.favorites.count_in(&folder.entry.path, &sight); }
+        self.tree.count_hearts(&self.data.favorites, &self.data.veil);
         self.dirty = true;
     }
 
@@ -969,6 +1065,12 @@ impl App {
     }
 
     pub fn forget_missing(&mut self) {
+        if self.scope == Scope::Secure {
+            let gone: Vec<String> = self.data.vault.folders.iter().filter(|folder| !media::exists(folder) && media::exists(&media::root(folder))).cloned().collect();
+            for folder in &gone { if let Err(error) = self.data.secure(folder, false) { return self.finish(format!("That couldn't be saved. {}", why(&error)), false); } }
+            self.finish(if gone.is_empty() { "The missing folders are on a drive that isn't connected, so they were kept.".into() } else { format!("Forgot {} that no longer exist.", count(gone.len(), "folder")) }, false);
+            return self.refresh();
+        }
         let noun = if self.scope == Scope::Favorites { "favorite" } else { "photo" };
         match self.gathered().forget_missing() {
             Ok(0) => self.finish(format!("The missing {noun}s are on a drive that isn't connected, so they were kept."), false),
@@ -1021,6 +1123,9 @@ impl App {
             return false;
         }
         self.close_film();
+        self.stop_finding();
+        self.data.people.save();
+        self.leave_secure();
         self.cancel.store(true, Ordering::Relaxed);
         self.watch = None;
         self.remember_folder();
@@ -1034,4 +1139,20 @@ impl App {
         if name.is_empty() { folder.to_owned() } else { name.to_owned() }
     }
 
+    // ---- The rows at the top of the side bar ----
+
+    /// What they are. The secure folders have one as soon as there is such a folder, and the albums only where there is no room for their names.
+    pub fn side_rows(&self) -> Vec<(Act, Icon, &'static str)> {
+        let mut rows = vec![(Act::Scope(Scope::Folder), Icon::Folder, "This folder"), (Act::Scope(Scope::Deep), Icon::Grid, "With subfolders"), (Act::Scope(Scope::Favorites), Icon::Heart, "Favorites"), (Act::Scope(Scope::People), Icon::People, "People")];
+        if !self.data.vault.folders.is_empty() { rows.push((Act::Scope(Scope::Secure), Icon::Lock, "Secure folders")); }
+        rows.push((Act::ChooseFolder, Icon::OpenFolder, "Choose a folder"));
+        if self.narrow { rows.push((Act::Albums, Icon::Album, "Albums")); }
+        rows
+    }
+
+    /// Which of them stands for what is shown.
+    pub fn row(&self) -> Option<f32> {
+        let scope = if let Scope::Person(_) = self.scope { Scope::People } else { self.scope };
+        self.side_rows().iter().position(|(act, ..)| *act == Act::Scope(scope)).map(|at| at as f32)
+    }
 }

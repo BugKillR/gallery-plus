@@ -1,8 +1,11 @@
 //! Choices, pinned folders and albums, kept in small files on this PC.
 
 use crate::marks::Marks;
-use crate::media::{is_inside, is_same, join};
+use crate::media::{is_inside, is_same, join, key};
+use crate::people::People;
 use crate::time;
+use crate::vault::Vault;
+use crate::veil::Veil;
 use kit::json::Json;
 use kit::windows::Win32::UI::Shell::FOLDERID_LocalAppData;
 use std::io::{self, Write};
@@ -61,6 +64,11 @@ pub struct Data {
     pub pins: Vec<String>, pub favorites: Arc<Marks>, pub turns: Arc<Marks>,
     /// In the order the user gave them, below any new ones.
     pub albums: Vec<Album>,
+    /// Folders the user doesn't want to see, those that only the PIN opens, and both together the way everybody asks about them.
+    hidden: Vec<String>, pub vault: Vault, pub veil: Arc<Veil>,
+    pub people: Arc<People>,
+    /// Whether the pinned folders are in sight.
+    pub pins_open: bool,
     pub side: f32, pub details: f32,
     /// How loud videos are, from 0 to 1.
     pub volume: f32, pub muted: bool,
@@ -81,7 +89,9 @@ impl Data {
             sort: Sort::ALL.into_iter().find(|sort| sort.name() == named("Sort")).unwrap_or(Sort::Newest),
             tile: TileSize::ALL.into_iter().find(|size| size.name() == named("TileSize")).unwrap_or(TileSize::Medium),
             folders_on_top: !matches!(settings.get("FoldersOnTop"), Json::Bool(false)),
-            pins: pins(&folder).unwrap_or_default(),
+            pins: folders(&folder, PINS).unwrap_or_default(), pins_open: !matches!(settings.get("PinnedOpen"), Json::Bool(false)),
+            hidden: folders(&folder, HIDDEN).unwrap_or_default(), vault: Vault::open(&folder), veil: Arc::default(),
+            people: Arc::new(People::open(&folder)),
             favorites: Arc::new(Marks::open(join(&folder, "favorites.json"))),
             turns: Arc::new(Marks::open(join(&folder, "turns.json"))),
             volume: (settings.get("Volume").whole().unwrap_or(100) as f32 / 100.0).clamp(0.0, 1.0),
@@ -91,7 +101,32 @@ impl Data {
             folder,
         };
         data.read_albums();
+        data.weave();
         Ok(data)
+    }
+
+    /// Notes anew which folders are out of sight.
+    fn weave(&mut self) {
+        let keys = |folders: &[String]| folders.iter().map(|folder| key(folder)).collect();
+        self.veil = Arc::new(Veil { hidden: keys(&self.hidden), secure: keys(&self.vault.folders) });
+    }
+
+    /// Takes a folder out of sight, or lets it be seen again.
+    pub fn hide(&mut self, folder: &str, hidden: bool) -> io::Result<()> {
+        self.hidden = change_folders(&self.folder, HIDDEN, &self.hidden, |folders| {
+            folders.retain(|known| !is_same(known, folder));
+            if hidden { folders.push(folder.to_owned()); }
+        })?;
+        self.weave();
+        Ok(())
+    }
+
+    /// Puts a folder behind the PIN, or takes it out again.
+    pub fn secure(&mut self, folder: &str, secure: bool) -> io::Result<()> {
+        if secure { self.vault.put(folder)?; } else { self.vault.take(folder)?; }
+        self.weave();
+        if secure { self.people.forget(&self.veil.only_secure()); }
+        Ok(())
     }
 
     /// Finds out which albums there are now. Another window may have made or changed some.
@@ -140,6 +175,7 @@ impl Data {
             ("Muted".into(), Json::Bool(self.muted)),
             ("SideWidth".into(), Json::Whole(self.side as i64)),
             ("DetailsWidth".into(), Json::Whole(self.details as i64)),
+            ("PinnedOpen".into(), Json::Bool(self.pins_open)),
         ]);
         if let Err(error) = save(&join(&self.folder, "settings.json"), &value) { self.log(&format!("Saving the settings failed: {error}")); }
     }
@@ -153,29 +189,38 @@ impl Data {
         });
     }
 
-    /// Hearts, turns, albums and pins go along when files or folders get another path.
+    /// Hearts, turns, albums, people, pins and what is out of sight go along when files or folders get another path.
     pub fn moved(&mut self, moves: &[Move]) {
         for marks in self.marks() { self.report(marks.moved(moves)); }
+        self.people.moved(moves);
+        let secure = self.vault.moved(moves);
+        self.report(secure.map(|_| ()));
+        if self.hidden.iter().any(|folder| moves.iter().any(|one| followed(folder, one).is_some())) {
+            match change_folders(&self.folder, HIDDEN, &self.hidden, |folders| for one in moves { for folder in folders.iter_mut() { if let Some(now) = followed(folder, one) { *folder = now; } } }) { Ok(now) => self.hidden = now, Err(error) => self.report(Err(error)) }
+        }
+        self.weave();
         if !self.pins.iter().any(|pin| moves.iter().any(|one| followed(pin, one).is_some())) { return; }
         self.change_pins(|pins| for one in moves { for pin in pins.iter_mut() { if let Some(now) = followed(pin, one) { *pin = now; } } });
     }
 
     pub fn removed(&mut self, paths: &[String]) {
         for marks in self.marks() { self.report(marks.removed(paths)); }
+        self.people.removed(paths);
+        let secure = self.vault.removed(paths);
+        self.report(secure.map(|_| ()));
         let gone = |pin: &String| paths.iter().any(|path| is_same(pin, path) || is_inside(pin, path));
+        if self.hidden.iter().any(gone) {
+            match change_folders(&self.folder, HIDDEN, &self.hidden, |folders| folders.retain(|folder| !gone(folder))) { Ok(now) => self.hidden = now, Err(error) => self.report(Err(error)) }
+        }
+        self.weave();
         if self.pins.iter().any(gone) { self.change_pins(|pins| pins.retain(|pin| !gone(pin))); }
     }
 
     fn change_pins(&mut self, change: impl FnOnce(&mut Vec<String>)) {
-        // Another window may have changed them in the meantime.
-        let mut now = pins(&self.folder).unwrap_or_else(|| self.pins.clone());
-        change(&mut now);
-        let value = Json::List(now.iter().cloned().map(Json::Text).collect());
-        self.pins = now;
-        if let Err(error) = save(&join(&self.folder, "pins.json"), &value) { self.log(&format!("Saving the pinned folders failed: {error}")); }
+        match change_folders(&self.folder, PINS, &self.pins, change) { Ok(now) => self.pins = now, Err(error) => self.log(&format!("Saving the pinned folders failed: {error}")) }
     }
 
-    fn report(&self, result: io::Result<()>) { if let Err(error) = result { self.log(&format!("Saving favorites or albums failed: {error}")); } }
+    fn report(&self, result: io::Result<()>) { if let Err(error) = result { self.log(&format!("Saving what belongs to photos or folders failed: {error}")); } }
 
     pub fn log(&self, message: &str) { log(&self.folder, message); }
 }
@@ -190,9 +235,21 @@ pub fn log(folder: &str, message: &str) {
 
 pub fn load(path: &str) -> Option<Json> { Json::read(&std::fs::read_to_string(path).ok()?) }
 
+/// Small files that are only a list of folders.
+const PINS: &str = "pins.json";
+const HIDDEN: &str = "hidden.json";
+
+/// Changes such a list and returns it. Another window may have changed it in the meantime.
+fn change_folders(data: &str, name: &str, known: &[String], change: impl FnOnce(&mut Vec<String>)) -> io::Result<Vec<String>> {
+    let mut now = folders(data, name).unwrap_or_else(|| known.to_vec());
+    change(&mut now);
+    save(&join(data, name), &Json::List(now.iter().cloned().map(Json::Text).collect()))?;
+    Ok(now)
+}
+
 /// None if there is a file that can't be read.
-fn pins(folder: &str) -> Option<Vec<String>> {
-    let path = join(folder, "pins.json");
+fn folders(data: &str, name: &str) -> Option<Vec<String>> {
+    let path = join(data, name);
     if !crate::media::exists(&path) { return Some(Vec::new()); }
     Some(load(&path)?.list()?.iter().filter_map(|pin| pin.text().map(str::to_owned)).collect())
 }
@@ -216,16 +273,29 @@ mod tests {
         one.removed(&[r"C:\Pictures\Family".into()]);
         one.pin("d:", false);
         assert_eq!(open().pins.join("|"), r"C:\Pictures\Trips", "a deleted folder isn't pinned any more");
+        // The same goes for what is out of sight.
+        one.hide(r"C:\Pictures\Textures", true).unwrap();
+        other.hide(r"D:\Old", true).unwrap();
+        one.hide(r"D:\Games", true).unwrap();
+        one.vault.set_pin("2580").unwrap();
+        one.secure(r"C:\Pictures\Ours", true).unwrap();
+        one.moved(&[(r"C:\Pictures".into(), r"C:\Photos".into())]);
+        for data in [&one, &open()] { assert!(data.veil.hides(r"C:\Photos\Textures") && data.veil.hides(r"D:\Old") && data.veil.secures(r"C:\Photos\Ours\a.jpg") && !data.veil.covers(r"C:\Pictures\Ours")); }
+        one.removed(&[r"C:\Photos\Textures".into()]);
+        one.hide(r"d:\old\", false).unwrap();
+        one.secure(r"C:\Photos\Ours", false).unwrap();
+        assert!(open().veil.hidden == [key(r"D:\Games")] && open().veil.secure.is_empty() && !open().vault.has_pin());
+        one.moved(&[(r"C:\Photos".into(), r"C:\Pictures".into())]);
         (one.sort, one.tile, one.last_folder) = (Sort::Size, TileSize::Large, Some("C:\\ışık".into()));
-        (one.volume, one.muted, one.folders_on_top, one.side, one.details) = (0.35, true, false, 300.0, 230.0);
+        (one.volume, one.muted, one.folders_on_top, one.side, one.details, one.pins_open) = (0.35, true, false, 300.0, 230.0, false);
         one.save_settings();
         let after = open();
         assert_eq!((after.sort, after.tile, after.last_folder.as_deref()), (Sort::Size, TileSize::Large, Some("C:\\ışık")));
-        assert_eq!((after.volume, after.muted, after.folders_on_top, after.side, after.details), (0.35, true, false, 300.0, 230.0));
+        assert_eq!((after.volume, after.muted, after.folders_on_top, after.side, after.details, after.pins_open), (0.35, true, false, 300.0, 230.0, false));
         assert_eq!([within(10.0, SIDE), within(9000.0, SIDE), within(10.0, DETAILS), within(9000.0, DETAILS)], [174.0, 310.0, 224.0, 400.0]);
         // As the first version wrote them.
         std::fs::write(join(&work, "settings.json"), "{\r\n  \"LastFolder\": \"C:\\\\Users\",\r\n  \"Sort\": \"Oldest\",\r\n  \"TileSize\": \"Small\"\r\n}").unwrap();
         assert_eq!((open().sort, open().tile, open().volume, open().muted, open().folders_on_top), (Sort::Oldest, TileSize::Small, 1.0, false, true));
-        assert_eq!((open().side, open().details), (SIDE, DETAILS));
+        assert_eq!((open().side, open().details, open().pins_open), (SIDE, DETAILS, true));
     }
 }

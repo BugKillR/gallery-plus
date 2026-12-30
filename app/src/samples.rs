@@ -212,6 +212,43 @@ pub fn trip(work: &str) -> String {
     home
 }
 
+/// Who is in the drawn photos of `family`: five people, six times each, and then several of them at once.
+pub fn who_is_in(photo: usize) -> &'static [usize] {
+    match photo { 0..6 => &[0], 6..12 => &[1], 12..18 => &[2], 18..24 => &[3], 24..30 => &[4], 30 => &[0, 1], 31 => &[0, 2], 32 => &[1, 2, 3], 33 => &[3, 4], 34 => &[0, 1, 4], _ => &[] }
+}
+
+/// 36 photos of people who don't exist, all of them drawn. The first one is DSCF3000. Returns their folder.
+pub fn family(work: &str) -> String {
+    const ALL: &[u8] = include_bytes!("../samples/people.jpg");
+    static DRAWN: std::sync::OnceLock<Vec<Vec<u8>>> = std::sync::OnceLock::new();
+    let folder = join(work, "Family");
+    let drawn = DRAWN.get_or_init(|| {
+        kit::system::start_com();
+        let sheet = crate::pictures::upright(&crate::media::describe(&put(work, "sheet.jpg", Some(ALL), None)).unwrap(), 0, 4096).unwrap();
+        std::fs::remove_file(join(work, "sheet.jpg")).unwrap();
+        let (w, h) = (sheet.w as usize / 6, sheet.h as usize / 6);
+        std::thread::scope(|threads| {
+            let making: Vec<_> = (0..36).map(|i| { let sheet = &sheet; threads.spawn(move || {
+                kit::system::start_com();
+                // Each is cut out and made three times as large, softly.
+                let (left, top) = (i % 6 * w, i / 6 * h);
+                let point = |x: usize, y: usize, part: usize| sheet.data[((top + y.min(h - 1)) * sheet.w as usize + left + x.min(w - 1)) * 4 + part] as usize;
+                let mut data = Vec::with_capacity(w * h * 36);
+                for y in 0..h * 3 { for x in 0..w * 3 { for part in 0..4 {
+                    let ((x, right), (y, below)) = ((x / 3, x % 3), (y / 3, y % 3));
+                    let line = |y: usize| point(x, y, part) * (3 - right) + point(x + 1, y, part) * right;
+                    data.push(((line(y) * (3 - below) + line(y + 1) * below) / 9) as u8);
+                } } }
+                Pixels { w: w as u32 * 3, h: h as u32 * 3, data }.jpeg(0.88).unwrap()
+            }) }).collect();
+            making.into_iter().map(|one| one.join().unwrap()).collect()
+        })
+    });
+    let start = crate::time::read("2026-11-02T10:00:00Z").unwrap();
+    for (i, data) in drawn.iter().enumerate() { put(&folder, &format!("DSCF{}.JPG", 3000 + i), Some(data), Some(start + i as i64 * 600_000_000)); }
+    folder
+}
+
 /// A real video of two landscapes, one second each, with a quiet tone. Windows makes it.
 pub fn video(folder: &str, name: &str, taken: Option<Ticks>) -> String {
     use kit::windows::Foundation::TimeSpan;

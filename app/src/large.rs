@@ -161,7 +161,7 @@ impl App {
         self.dirty = true;
     }
 
-    /// Back to the sheet: the cross, Esc, Enter, a click beside the picture, or a mouse's back button.
+    /// Back to the sheet. The cross, Esc, Enter, a click beside the picture and a mouse's back button do it with `put_away`.
     pub fn close_large(&mut self) {
         if !self.large.open { return; }
         (self.large.hold, self.large.dragging) = (None, false);
@@ -236,7 +236,7 @@ impl App {
 
     /// Opens a folder, or shows a photo large.
     pub fn view(&mut self) {
-        match self.current { Some(Tile::Folder(i)) => { let folder = self.folders[i].entry.path.clone(); self.open_folder(&folder, None); } _ => self.show_large() }
+        match self.current { Some(Tile::Folder(i)) => { let folder = self.folders[i].entry.path.clone(); self.open_folder(&folder, None); } Some(Tile::Person(i)) => { let who = self.persons[i].shown.who; self.show_person(who); } _ => self.show_large() }
     }
 
     // ---- Pictures ----
@@ -397,7 +397,7 @@ impl App {
     fn click_at(&mut self, at: (f32, f32)) {
         if self.is_near_arrow(at) { self.step(if at.0 < self.large.stage.center().0 { -1 } else { 1 }); }
         else if self.is_on_picture(at) { self.stop_slides(); self.play_or_pause(); }
-        else if !self.full { self.close_large(); }
+        else if !self.full { self.put_away(); }
     }
 
     /// Two fingers sideways on a touchpad, or a tilted wheel. One movement is one photo, however long it rolls on.

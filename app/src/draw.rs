@@ -2,18 +2,23 @@
 //! and every place that can be clicked is noted down on the way.
 
 use crate::app::{Act, App, Bar, Edge, Focus, Folder, Line, Pane, Scope, Scroll, Show, Small, Tile};
+use crate::covers::{CIRCLE, Cutting};
 use crate::data::{Album, DETAILS, SIDE, TileSize};
 use crate::desk::{SmallKey, Task};
 use crate::input::{ASK_FONT, Grab, SEARCH_FONT, SHOWS, SORTS, thumb};
 use crate::large::{Shown, clock};
 use crate::media::MediaFile;
+use crate::persons::Person;
 use crate::pictures::Shape;
+use crate::tree::{HEADING, TreeLine};
 use crate::update::spoken;
+use crate::veil::Veil;
 use crate::words::{count, join, number, size};
 use kit::canvas::font;
 use kit::theme::*;
 use kit::ui::{Kind, Role, Touch, Ui};
 use kit::{Canvas, Icon, Rect};
+use std::sync::Arc;
 use std::time::Instant;
 
 type Pen<'c> = Ui<'c, Act>;
@@ -23,9 +28,11 @@ const HEART_CIRCLE: Color = 0xB3000000;
 
 /// What is still missing for this picture of the window, most urgent first.
 #[derive(Default)]
-struct Needs { now: Vec<Task>, soon: Vec<Task>, later: Vec<Task>, frame: u64, scale: f32 }
+struct Needs { now: Vec<Task>, soon: Vec<Task>, later: Vec<Task>, frame: u64, scale: f32, veil: Arc<Veil> }
 
 impl Needs {
+    fn glance(&self, folder: &Folder) -> Option<Task> { (folder.glance.is_none() && !folder.closed).then(|| Task::Glance(folder.id, folder.entry.path.clone(), self.veil.clone())) }
+
     fn shape(&self, w: f32, h: f32, turn: u8, cover: bool) -> Shape {
         let (w, h) = ((w * self.scale).round() as u32, (h * self.scale).round() as u32);
         let (w, h) = if turn % 2 == 1 { (h, w) } else { (w, h) };
@@ -54,19 +61,19 @@ pub fn paint(app: &mut App, c: &mut Canvas) -> kit::windows::core::Result<()> {
 
     c.begin(PAGE);
     let all = c.area();
-    let mut needs = Needs { frame: app.frame, scale: c.scale, ..Default::default() };
+    let mut needs = Needs { frame: app.frame, scale: c.scale, veil: app.sight(), ..Default::default() };
     let focus = match &app.focus { Focus::Zone(act) => Some(act.clone()), _ => None };
     let touch = Touch { hot: if app.auto.is_some() { None } else { app.hot.clone() }, down: app.down.clone(), focus };
     let mut ui = Ui::new(c, touch);
 
     (app.wide, app.narrow) = (all.w, all.w < NARROW_BELOW);
     let (side, details_wide) = if app.full { (0.0, 0.0) } else { app.widths() };
-    let (side, info) = (ui.c.snap(side), if app.current.is_some() { ui.c.snap(details_wide) } else { 0.0 });
+    let (side, info) = (ui.c.snap(side), if matches!(app.current, Some(Tile::Folder(_) | Tile::Photo(_))) { ui.c.snap(details_wide) } else { 0.0 });
     let middle = Rect::new(side, 0.0, (all.w - side - info).max(0.0), all.h);
     app.large.stage = middle.cut(0.0, 0.0, 0.0, if app.full { 0.0 } else { 60.0 });
     app.large.whole = app.full;
     if !app.full { side_bar(&mut ui, app, Rect::new(0.0, 0.0, side, all.h)); }
-    if app.large.open { large(&mut ui, app, middle); } else {
+    if app.large.open { large(&mut ui, app, middle); } else if app.scope == Scope::Nothing { blank(&mut ui, app, middle); } else {
         let top = head(&mut ui, app, middle);
         let bottom = foot(&mut ui, app, middle);
         sheet(&mut ui, app, Rect::new(middle.x, top, middle.w, (bottom - top).max(0.0)), &mut needs);
@@ -112,6 +119,7 @@ fn take_pictures(app: &mut App, c: &Canvas) {
     let stage = app.large.stage;
     app.large.scale = c.scale;
     app.large.upload(c);
+    if let Some(cutting) = app.ask.as_mut().and_then(|ask| ask.cutting.as_mut()) { cutting.upload(c); }
     if let Some(film) = &mut app.large.film && let Err(error) = film.fetch(c) { app.data.log(&format!("Showing a video failed: {}", error.message())); }
     // A photo that moves shows its next picture when it is due.
     if app.large.open && let Some(i) = app.chosen() {
@@ -160,16 +168,18 @@ fn side_bar(ui: &mut Pen, app: &mut App, r: Rect) {
     }
     let top = 38.0 + brand;
     let row = |at: usize| Rect::new(12.0, top + at as f32 * 40.0, r.w - 24.0, 38.0);
-    let in_album = matches!(app.scope, Scope::Album(_));
-    if !in_album { ui.c.fill(row(0).moved(0.0, app.highlight.now() * 40.0), 6.0, CONTROL); }
-    let scopes = [(Scope::Folder, Icon::Folder, "This folder"), (Scope::Deep, Icon::Grid, "With subfolders"), (Scope::Favorites, Icon::Heart, "Favorites")];
-    for (at, (scope, icon, name)) in scopes.into_iter().enumerate() {
-        let (act, r, on) = (Act::Scope(scope), row(at), app.scope == scope);
-        let hot = ui.is_hot(&act);
-        ui.c.icon(icon, Rect::new(r.x + 11.0, r.y + 10.0, 18.0, 18.0), if on { WHITE } else { FAINT }, None, 1.9);
+    let (rows, here, in_album) = (app.side_rows(), app.row(), matches!(app.scope, Scope::Album(_)));
+    if here.is_some() { ui.c.fill(row(0).moved(0.0, app.highlight.now() * 40.0), 6.0, CONTROL); }
+    let last = rows.len() - 1;
+    for (at, (act, icon, name)) in rows.into_iter().enumerate() {
+        // Most of them show something. The others only open a menu or a window.
+        let (r, place, albums) = (row(at), matches!(act, Act::Scope(_)), act == Act::Albums);
+        let (on, hot) = (here == Some(at as f32) || albums && in_album, ui.is_hot(&act));
+        if !place && (on || hot) { ui.c.fill(r, 6.0, if on { CONTROL } else { RAISED }); }
+        ui.c.icon(icon, Rect::new(r.x + 11.0, r.y + 10.0, 18.0, 18.0), if on { WHITE } else if hot && !place { INK } else { FAINT }, None, 1.9);
         if !app.narrow {
             ui.c.label(name, Rect::new(r.x + 41.0, r.y, r.w - 45.0, r.h), font(14.0, if on { WHITE } else if hot { INK } else { QUIET }));
-            if scope == Scope::Favorites {
+            if act == Act::Scope(Scope::Favorites) {
                 let (hearts, words) = (number(app.hearts), font(11.0, QUIET).bold());
                 let (w, h) = (ui.c.width(&hearts, words) + 16.0, ui.c.line(words) + 4.0);
                 let badge = Rect::new(r.right() - 11.0 - w, r.y + (r.h - h) / 2.0, w, h);
@@ -178,24 +188,11 @@ fn side_bar(ui: &mut Pen, app: &mut App, r: Rect) {
             }
         }
         ui.ring(&act, r);
-        let zone = ui.zone(act, r).name(name).role(Role::Choice).on(on);
+        let zone = ui.zone(act, r).name(name).on(on);
+        if place { zone.role(Role::Choice); }
         if app.narrow { zone.tip(name); }
     }
-    let (act, r4) = (Act::ChooseFolder, row(3));
-    let hot = ui.is_hot(&act);
-    if hot { ui.c.fill(r4, 6.0, RAISED); }
-    ui.c.icon(Icon::OpenFolder, Rect::new(r4.x + 11.0, r4.y + 10.0, 18.0, 18.0), if hot { INK } else { FAINT }, None, 1.9);
-    if !app.narrow { ui.c.label("Choose a folder", Rect::new(r4.x + 41.0, r4.y, r4.w - 45.0, r4.h), font(14.0, if hot { INK } else { QUIET })); }
-    ui.ring(&act, r4);
-    let zone = ui.zone(act, r4).name("Choose a folder");
     if app.narrow {
-        zone.tip("Choose a folder");
-        let (act, r) = (Act::Albums, row(4));
-        let hot = ui.is_hot(&act);
-        if in_album || hot { ui.c.fill(r, 6.0, if in_album { CONTROL } else { RAISED }); }
-        ui.c.icon(Icon::Album, Rect::new(r.x + 11.0, r.y + 10.0, 18.0, 18.0), if in_album { WHITE } else if hot { INK } else { FAINT }, None, 1.9);
-        ui.ring(&act, r);
-        ui.zone(act, r).name("Albums").tip("Albums").on(in_album);
         for pane in [Pane::Tree, Pane::Albums] { app.scrolls[pane as usize] = Scroll::default(); }
         new_update(ui, app, Rect::new(12.0, r.h - 50.0, r.w - 24.0, 38.0));
         return;
@@ -215,7 +212,7 @@ fn side_bar(ui: &mut Pen, app: &mut App, r: Rect) {
     ui.c.text(&drive, Rect { h: first, ..inside }, small);
     ui.c.text(&text, Rect::new(inside.x, inside.y + first + 4.0, inside.w + 12.0, second), words);
     ui.meter(inside.x, inside.bottom() - 4.0, inside.w, used);
-    let start = row(3).bottom() + 14.0;
+    let start = row(last).bottom() + 14.0;
     let end = if new_update(ui, app, Rect::new(card.x, card.y - 50.0, card.w, 38.0)) { card.y - 58.0 } else { card.y };
     let all = Rect::new(12.0, start, r.w - 13.0, end - start);
     let below = albums(ui, app, all);
@@ -249,7 +246,7 @@ fn albums(ui: &mut Pen, app: &mut App, r: Rect) -> f32 {
     let first = ui.c.line(words);
     ui.c.text("Albums", Rect::new(r.x + 11.0, r.y, r.w, first), words);
     ui.icon_button(Act::NewAlbum, Rect::new(r.right() - 42.0, r.y + (first - 24.0) / 2.0, 26.0, 24.0), Icon::Plus, 14.0, true).tip("New album");
-    let (many, most) = (app.data.albums.len(), ((r.h * 0.42 / NODE) as usize).max(2));
+    let (many, most) = (app.data.albums.len(), ((r.h * 0.42 / NODE) as usize).max(1));
     let list = Rect::new(r.x, r.y + first + 6.0, r.w, many.min(most) as f32 * NODE);
     let scroll = &mut app.scrolls[Pane::Albums as usize];
     (scroll.view, scroll.content) = (list, many as f32 * NODE);
@@ -269,20 +266,17 @@ fn albums(ui: &mut Pen, app: &mut App, r: Rect) -> f32 {
     }
     ui.unclip();
     scroll_bar(ui, &scroll, Pane::Albums);
-    list.bottom() - r.y + if many > 0 { 14.0 } else { 6.0 }
+    list.bottom() - r.y + if many > 0 { 14.0 } else { 10.0 }
 }
 
 fn tree(ui: &mut Pen, app: &mut App, r: Rect) {
-    let words = font(12.0, FAINT);
-    let first = ui.c.line(words);
-    ui.c.text("Folders", Rect::new(r.x + 11.0, r.y, r.w, first), words);
-    let r = r.cut(0.0, first + 6.0, 0.0, 0.0);
-    let show = app.tree.show.take().and_then(|id| app.tree.nodes.iter().position(|node| node.id == id));
+    let r = Rect { h: r.h.max(0.0), ..r };
+    let (lines, high) = app.tree.lines(app.data.pins_open);
+    let show = app.tree.show.take().and_then(|id| lines.iter().find(|(_, line)| matches!(line, TreeLine::Node(at) if app.tree.nodes[*at].id == id))).map(|(y, _)| *y);
     let scroll = &mut app.scrolls[Pane::Tree as usize];
-    (scroll.view, scroll.content) = (r, app.tree.nodes.len() as f32 * NODE);
+    (scroll.view, scroll.content) = (r, high);
     scroll.to = scroll.to.clamp(0.0, scroll.most());
-    if let Some(at) = show {
-        let y = at as f32 * NODE;
+    if let Some(y) = show {
         if y < scroll.to { scroll.jump(y); } else if y + NODE > scroll.to + r.h { scroll.jump(y + NODE - r.h); }
     }
     scroll.at = scroll.at.min(scroll.most());
@@ -290,9 +284,13 @@ fn tree(ui: &mut Pen, app: &mut App, r: Rect) {
     // In a narrow side bar, folders inside others move in less, so that more of their names can be read.
     let step = (11.0 - (SIDE - 13.0 - r.w).max(0.0) * 0.081).max(5.0);
     ui.clip(r);
-    let first = (scroll.at / NODE) as usize;
-    for (at, node) in app.tree.nodes.iter().enumerate().skip(first).take((r.h / NODE) as usize + 2) {
-        let row = Rect::new(r.x, ui.c.snap(r.y + at as f32 * NODE - scroll.at), r.w - 1.0 - bar, NODE);
+    for &(y, line) in lines.iter().filter(|(y, _)| *y + NODE > scroll.at && *y < scroll.at + r.h) {
+        let row = Rect::new(r.x, ui.c.snap(r.y + y - scroll.at), r.w - 1.0 - bar, NODE);
+        let node = match line {
+            TreeLine::Node(at) => &app.tree.nodes[at],
+            line => { tree_heading(ui, app, Rect { h: HEADING, ..row }, line == TreeLine::Pinned); continue; }
+        };
+        if node.veiled { veiled(ui, node, row, step); continue; }
         let (open, expand) = (Act::Node(node.id), Act::Expand(node.id));
         let (hot, current) = (ui.is_hot(&open) || ui.is_hot(&expand), app.tree.current == Some(node.id));
         let color = if current { WHITE } else if hot { INK } else { QUIET };
@@ -324,9 +322,36 @@ fn tree(ui: &mut Pen, app: &mut App, r: Rect) {
     scroll_bar(ui, &scroll, Pane::Tree);
 }
 
+/// What is above the pinned folders, which a click puts away or brings back, and above all others.
+fn tree_heading(ui: &mut Pen, app: &App, r: Rect, pinned: bool) {
+    let words = font(12.0, FAINT);
+    let (name, high) = (if pinned { "Pinned" } else { "Folders" }, ui.c.line(words));
+    if !pinned { ui.c.text(name, Rect::new(r.x + 11.0, r.y, r.w, high), words); return; }
+    let (act, open) = (Act::Pinned, app.data.pins_open);
+    let color = if ui.is_hot(&act) { INK } else { FAINT };
+    let w = ui.c.width(name, words);
+    ui.c.text(name, Rect::new(r.x + 11.0, r.y, w + 1.0, high), words.color(color));
+    let arrow = Rect::new(r.x + 17.0 + w, r.y + (high - 11.0) / 2.0, 11.0, 11.0);
+    ui.c.turned(if open { 90.0 } else { 0.0 }, arrow.center(), || ui.c.icon(Icon::Right, arrow, color, None, 1.9));
+    let many = app.data.pins.iter().filter(|pin| !app.data.veil.secures(pin)).count();
+    // While they are out of sight, this says that there are some.
+    if !open { ui.c.text(&number(many), Rect::new(r.x + 11.0, r.y, r.w - 22.0, high), words.right()); }
+    let place = Rect { h: high + 4.0, y: r.y - 2.0, ..r };
+    ui.ring(&act, place);
+    ui.zone(act, place).name(format!("Pinned, {}", count(many, "folder"))).tip(if open { "Hide the pinned folders" } else { "Show the pinned folders" }).role(Role::Tick).on(open);
+}
+
+/// A folder the user has hidden. It is there so that it can be brought back, and does nothing else.
+fn veiled(ui: &mut Pen, node: &crate::tree::Node, row: Rect, step: f32) {
+    let (x, color) = (row.x + 5.0 + node.depth.min(6) as f32 * step, faded(QUIET, 0.45));
+    ui.c.icon(Icon::Unseen, Rect::new(x + 25.0, row.y + 8.0, 15.0, 15.0), color, None, 1.9);
+    ui.c.label(&node.name, Rect::new(x + 49.0, row.y, row.right() - 11.0 - x - 49.0, row.h), font(13.0, color));
+    ui.zone(Act::Node(node.id), row).name(format!("{}, hidden", node.name)).tip("Hidden. Right-click to unhide it").role(Role::Item).no_focus().arrow();
+}
+
 fn album(ui: &mut Pen, app: &App, album: &Album, row: Rect, held: bool) {
     let act = Act::Scope(Scope::Album(album.id));
-    let (hot, current, photos) = (ui.is_hot(&act), app.scope == Scope::Album(album.id), album.photos.count());
+    let (hot, current, photos) = (ui.is_hot(&act), app.scope == Scope::Album(album.id), album.photos.count(&app.data.veil));
     let color = if held { FAINT } else if current { WHITE } else if hot { INK } else { QUIET };
     if current || hot { ui.c.fill(row, 6.0, if current { CONTROL } else { RAISED }); }
     if app.target.as_ref() == Some(&act) { ui.c.outline(row, 6.0, WHITE, 1.0); }
@@ -379,30 +404,41 @@ fn head(ui: &mut Pen, app: &mut App, r: Rect) -> f32 {
     let (title, quiet) = (font(26.0, INK).bold(), font(14.0, QUIET).wraps());
     let (y, high) = (44.0, ui.c.line(title));
     let (field, reload) = (if app.narrow { 150.0 } else { 210.0 }, ui.button_size("Reload", Kind::Plain).0);
-    let folder = !app.narrow && !app.scope.is_gathered();
-    let forget = app.scope.is_gathered() && app.missing > 0;
-    let mut w = field + 8.0 + reload + 8.0;
-    if folder { w += ui.button_size("New folder", Kind::Ghost).0; }
-    if forget { w += ui.button_size("Forget missing", Kind::Ghost).0; }
+    // Nobody is there before the user wants to have people found, and people and secure folders aren't sorted.
+    let (off, whole) = (app.scope == Scope::People && !app.finding.on, matches!(app.scope, Scope::People | Scope::Secure));
+    let mut buttons: Vec<(Act, &str, String)> = Vec::new();
+    if !app.narrow && !app.scope.is_gathered() { buttons.push((Act::NewFolder, "New folder", String::new())); }
+    match app.scope {
+        Scope::People => buttons.push((Act::PeopleFolders, "Folders", "Where people are looked for, and more".into())),
+        Scope::Person(who) => buttons.push((Act::Name, if app.data.people.name_of(who).is_some() { "Rename" } else { "Add a name" }, String::new())),
+        Scope::Secure => buttons.push((Act::ChangePin, "Change PIN", String::new())),
+        _ => {}
+    }
+    if app.is_in_secure() { buttons.push((Act::Lock, "Lock", "Close the secure folders until the PIN is entered again".into())); }
+    if app.scope.is_gathered() && app.missing > 0 {
+        let what = match app.scope { Scope::Favorites => "favorites whose files", Scope::Secure => "folders that", _ => "photos whose files" };
+        buttons.push((Act::Forget, "Forget missing", format!("Removes the {what} no longer exist")));
+    }
+    let w = field + 8.0 + reload + 8.0 + buttons.iter().map(|(_, label, _)| ui.button_size(label, Kind::Ghost).0).sum::<f32>();
     let right = r.right() - 24.0;
     // Only where it leaves enough for the name of the album. Ctrl+A does the same.
     let select = ui.button_size("Select all", Kind::Ghost).0;
     let all = matches!(app.scope, Scope::Album(_)) && !app.tiles.is_empty() && right - w - select - r.x - 28.0 >= 160.0;
-    if all { w += select; }
+    if all { buttons.insert(0, (Act::SelectAll, "Select all", "Select all (Ctrl+A)".into())); }
+    let w = if off { 0.0 } else if all { w + select } else { w };
     let words = Rect::new(r.x + 28.0, y, (right - w - r.x - 28.0).max(60.0), high);
     ui.c.text(&app.title(), words, title);
     let below = ui.c.text(&app.detail, Rect::new(words.x, y + high + 3.0, words.w - 16.0, 100.0), quiet);
     let bottom = y + (high + 3.0 + below).max(34.0);
+    if off { return bottom + 10.0; }
     let middle = bottom - 17.0;
     ui.button(Act::Reload, Rect::new(right - reload, bottom - 34.0, reload, 34.0), "Reload", Kind::Plain, true).tip("Reload (F5)");
     let place = Rect::new(right - reload - 8.0 - field, bottom - 34.0, field, 34.0);
     search(ui, app, place);
     let mut left = place.x - 8.0;
-    if folder { left = ui.button_before(Act::NewFolder, left, middle, "New folder", Kind::Ghost, true, 34.0); }
-    if all { left = ui.button_before(Act::SelectAll, left, middle, "Select all", Kind::Ghost, true, 34.0); if let Some(zone) = ui.zones.last_mut() { zone.tip("Select all (Ctrl+A)"); } }
-    if forget {
-        ui.button_before(Act::Forget, left, middle, "Forget missing", Kind::Ghost, true, 34.0);
-        if let Some(zone) = ui.zones.last_mut() { zone.tip(format!("Removes the {} whose files no longer exist", if app.scope == Scope::Favorites { "favorites" } else { "photos" })); }
+    for (act, label, tip) in buttons {
+        left = ui.button_before(act, left, middle, label, Kind::Ghost, true, 34.0);
+        if let Some(zone) = ui.zones.last_mut() { zone.tip(tip); }
     }
 
     // What is shown, in which order and how large.
@@ -411,7 +447,7 @@ fn head(ui: &mut Pen, app: &mut App, r: Rect) -> f32 {
     let shows: Vec<(Act, &str, bool, &str)> = SHOWS.into_iter().map(|(show, name)| (Act::Show(show), name, app.show == show, if name.is_empty() { "Only favorites" } else { "" })).collect();
     let sorts = SORTS.into_iter().map(|sort| (Act::Sort(sort), sort.name(), app.data.sort == sort, "")).collect();
     let sizes = TileSize::ALL.into_iter().zip(["S", "M", "L"]).map(|(size, name)| (Act::Size(size), name, app.data.tile == size, "Size of the previews (Ctrl+mouse wheel)")).collect();
-    for group in [shows, sorts, sizes] {
+    for group in if whole { vec![sizes] } else { vec![shows, sorts, sizes] } {
         let widths = widths(ui, &group.iter().map(|part| part.1).collect::<Vec<_>>());
         let w = widths.iter().sum::<f32>() + 6.0;
         if x + w > right && x > r.x + 28.0 { (x, y) = (r.x + 28.0, y + 42.0); }
@@ -459,7 +495,7 @@ fn search(ui: &mut Pen, app: &mut App, r: Rect) {
     ui.c.card(r, 6.0, CONTROL, if focused { QUIET } else { STRONG_LINE });
     ui.c.icon(Icon::Search, Rect::new(r.x + 12.0, r.y + 10.0, 14.0, 14.0), FAINT, None, 1.9);
     let inside = r.cut(33.0, 1.0, 11.0, 1.0);
-    if app.search.is_empty() { ui.c.label("Search name or film", inside.cut(1.0, 0.0, 0.0, 0.0), font(13.0, FAINT)); }
+    if app.search.is_empty() { ui.c.label(if matches!(app.scope, Scope::People | Scope::Secure) { "Search name" } else { "Search name or film" }, inside.cut(1.0, 0.0, 0.0, 0.0), font(13.0, FAINT)); }
     app.search.draw(ui.c, inside, SEARCH_FONT, focused, app.blink);
     ui.zone(Act::Search, r).name("Search here").tip("Search here (Ctrl+F)").role(Role::Field).arrow();
 }
@@ -470,6 +506,8 @@ fn search(ui: &mut Pen, app: &mut App, r: Rect) {
 fn foot(ui: &mut Pen, app: &App, r: Rect) -> f32 {
     let (left, right, words) = (r.x + 28.0, r.right() - 24.0, font(14.0, INK));
     let (text, part, undo) = match &app.bar {
+        // There are no photos to tick.
+        Bar::Choose if matches!(app.scope, Scope::People | Scope::Secure) => return r.bottom(),
         Bar::Choose => {
             let chosen = app.ticked();
             let loved = !chosen.is_empty() && chosen.iter().all(|&i| app.photos[i].favorite);
@@ -480,6 +518,7 @@ fn foot(ui: &mut Pen, app: &App, r: Rect) -> f32 {
             let mut buttons = Vec::new();
             if !chosen.is_empty() {
                 buttons.push(if matches!(app.scope, Scope::Album(_)) { (Act::TakeOut, "Remove from album", Kind::Plain) } else { (Act::AddToAlbum, "Add to album", Kind::Plain) });
+                if let Scope::Person(_) = app.scope { buttons.push((Act::TakeOut, "Not this person", Kind::Plain)); }
                 buttons.extend([(Act::Delete, "Delete", Kind::Plain), (Act::CopyTo, "Copy to", Kind::Plain), (Act::MoveTo, "Move to", Kind::Plain), (Act::Clear, "Clear", Kind::Ghost)]);
                 // The files of an album are only deleted with the menu.
                 if matches!(app.scope, Scope::Album(_)) { buttons.remove(1); }
@@ -575,7 +614,7 @@ fn sheet(ui: &mut Pen, app: &mut App, r: Rect, needs: &mut Needs) {
                 let h = row.h;
                 for (column, place) in tiles.clone().enumerate() {
                     let r = Rect::new(x + column as f32 * frame, y, frame, h);
-                    match app.tiles[place] { Tile::Photo(i) => photo(ui, app, i, r, needs), Tile::Folder(i) => folder(ui, app, i, r, needs) }
+                    match app.tiles[place] { Tile::Photo(i) => photo(ui, app, i, r, needs), Tile::Folder(i) => folder(ui, app, i, r, needs), Tile::Person(i) => person(ui, app, i, r, needs) }
                 }
             }
         }
@@ -597,13 +636,23 @@ fn ahead(app: &mut App, scroll: &Scroll, needs: &mut Needs) {
         for tile in &app.tiles[tiles.clone()] {
             match *tile {
                 Tile::Photo(i) => { let photo = &mut app.photos[i]; let shape = needs.shape(w, h, photo.turn, false); need(&mut needs.later, needs.frame, SmallKey::Photo(photo.id), &photo.files[0], &mut photo.small, shape); }
-                Tile::Folder(i) => if app.folders[i].glance.is_none() && !app.folders[i].closed { needs.later.push(Task::Glance(app.folders[i].id, app.folders[i].entry.path.clone())); }
+                Tile::Folder(i) => { let task = needs.glance(&app.folders[i]); needs.later.extend(task); }
+                Tile::Person(i) => { let shape = needs.shape(h, h, 0, true); need_face(&mut needs.later, needs.frame, &mut app.persons[i], shape); }
             }
         }
     }
 }
 
+/// Nothing is open. That is so after closing a photo that Windows opened, and leaves it to the user where to go.
+fn blank(ui: &mut Pen, app: &mut App, r: Rect) {
+    ui.zone(Act::Sheet, r).name("Nothing is open").role(Role::None).arrow();
+    app.scrolls[Pane::Sheet as usize] = Scroll { view: r, ..Default::default() };
+    let r = if matches!(app.bar, Bar::Choose) { r } else { let bottom = foot(ui, app, r); Rect { h: bottom - r.y, ..r } };
+    empty(ui, Icon::Picture, "Choose what you want to see on the left: a folder, your favorites, the people in your photos or an album.", r);
+}
+
 fn nothing(ui: &mut Pen, app: &App, r: Rect) {
+    if app.scope == Scope::People && app.trouble.is_none() { return nobody(ui, app, r); }
     let hearts = app.scope == Scope::Favorites || app.show == Show::Favorites;
     let album = matches!(app.scope, Scope::Album(_));
     let text = if let Some(trouble) = &app.trouble { trouble.as_str() }
@@ -611,14 +660,79 @@ fn nothing(ui: &mut Pen, app: &App, r: Rect) {
         else if album && app.missing > 0 && app.photos.is_empty() { "Nothing in this album can be found right now." }
         else if album && app.photos.is_empty() { "This album is empty. Select photos in any folder or among the favorites, and click Add to album." }
         else if app.scope == Scope::Favorites && app.photos.is_empty() { "No favorites yet. Point at a photo and click its heart, or press F." }
+        else if app.scope == Scope::Secure { "Your secure folders can't be found right now." }
+        else if matches!(app.scope, Scope::Person(_)) && app.photos.is_empty() { "There are no photos of this person any more." }
         else if app.show == Show::Favorites { "No favorites in here yet. Point at a photo and click its heart, or press F." }
         else if !app.photos.is_empty() { "Nothing of this kind in here." }
         else { "No photos or videos in this folder." };
+    empty(ui, if hearts { Icon::Heart } else if album { Icon::Album } else { Icon::Picture }, text, r);
+}
+
+/// Before the first search, this says what it would do. Later there may still be nobody.
+fn nobody(ui: &mut Pen, app: &App, r: Rect) {
+    if app.finding.on {
+        let text = if let Some(trouble) = &app.finding.at.trouble { trouble.as_str() }
+            else if app.search.text().split_whitespace().next().is_some() { "Nobody here has that name." }
+            else if app.finding.stop.is_some() { "Looking for people. Whoever is in at least 3 photos shows up here." }
+            else if !app.persons.is_empty() { "All people are hidden. The Folders button above can show them again." }
+            else { "Nobody is in at least 3 photos of these folders. With the Folders button above you can add more." };
+        empty(ui, Icon::People, text, r);
+        return;
+    }
+    let text = "Gallery+ can find the people in your photos by their faces, and put the photos of each of them together. That happens only on this PC, and nothing is sent anywhere.\n\nIt looks in Pictures, Desktop, Downloads, your pinned folders and the folder that is open. You can change that later.";
+    let (w, h) = ui.button_size("Find people", Kind::Primary);
+    let bottom = empty(ui, Icon::People, text, r.cut(0.0, 0.0, 0.0, h + 24.0));
+    ui.button(Act::FindPeople, Rect::new(r.x + (r.w - w) / 2.0, bottom + 24.0, w, h.max(38.0)), "Find people", Kind::Primary, true);
+}
+
+/// A few words in the middle of an empty place. Returns where they end.
+fn empty(ui: &mut Pen, icon: Icon, text: &str, r: Rect) -> f32 {
     let (words, w) = (font(14.0, QUIET).wraps().height(21.0).center(), (r.w - 40.0).min(420.0));
     let h = ui.c.measure(text, words, w).1;
     let place = r.middle(w, 56.0 + h);
-    ui.c.icon(if hearts { Icon::Heart } else if album { Icon::Album } else { Icon::Picture }, Rect::new(place.x + (w - 40.0) / 2.0, place.y, 40.0, 40.0), EMPTY, None, 1.4);
+    ui.c.icon(icon, Rect::new(place.x + (w - 40.0) / 2.0, place.y, 40.0, 40.0), EMPTY, None, 1.4);
     ui.c.text(text, Rect::new(place.x, place.y + 56.0, w, h), words);
+    place.bottom()
+}
+
+fn need_face(list: &mut Vec<Task>, frame: u64, one: &mut Person, shape: Shape) {
+    one.small.used = frame;
+    if one.small.shape != Some(shape) { list.push(Task::Face(one.shown.who, one.shown.cover.clone(), shape)); }
+}
+
+/// Somebody: their newest or chosen photo in a circle, the name or where to add one, and in how many photos.
+fn person(ui: &mut Pen, app: &mut App, i: usize, r: Rect, needs: &mut Needs) {
+    let (act, add) = (Act::Tile(Tile::Person(i)), Act::NamePerson(i));
+    let (hot, current, w) = (ui.is_hot(&act) || ui.is_hot(&add), app.current == Some(Tile::Person(i)), app.data.tile.width());
+    let one = &mut app.persons[i];
+    let body = r.inset(3.0);
+    let background = if current { HOVER } else if hot { RAISED } else { PAGE };
+    if current || hot { ui.c.fill(body, 8.0, background); }
+    let h = w * 2.0 / 3.0;
+    let face = Rect::new(ui.c.snap(body.x + 6.0 + (w - h) / 2.0), body.y + 6.0, h, h);
+    let shape = needs.shape(h, h, 0, true);
+    need_face(&mut needs.now, needs.frame, one, shape);
+    let strength = if one.shown.hidden { 0.4 } else { 1.0 };
+    ui.c.fill(face, h / 2.0, CONTROL);
+    if let Some(picture) = &one.small.picture { ui.c.whole(picture, face, 0, strength); ui.c.corners(face, h / 2.0, background); }
+    else if one.small.is_none() { ui.c.icon(Icon::Person, face.middle(h * 0.4, h * 0.4), EMPTY, None, 1.4); }
+    let (name, small) = (font(13.0, INK).center(), font(12.0, QUIET).center());
+    let (first, line, y) = (ui.c.line(name), ui.c.line(small), face.bottom() + 8.0);
+    let (x, wide) = (body.x + 7.0, w - 2.0);
+    let many = join([one.shown.hidden.then(|| "Hidden".into()), Some(count(one.shown.photos, "photo"))]);
+    ui.c.label(&many, Rect::new(x, y + first + 3.0, wide, line), small);
+    ui.zone(act.clone(), r).name(one.spoken()).role(Role::Item).on(current).no_focus();
+    match &one.shown.name {
+        Some(called) => ui.c.label(called, Rect::new(x, y, wide, first), name),
+        None => {
+            let text = "Add a name";
+            let half = (ui.c.width(text, name) + 16.0).min(wide) / 2.0;
+            let place = Rect::new(x + wide / 2.0 - half, y - 3.0, half * 2.0, first + 5.0);
+            if ui.is_hot(&add) { ui.c.fill(place, 4.0, if current { STRONG_LINE } else { HOVER }); }
+            ui.c.label(text, Rect::new(x, y, wide, first), name.color(if ui.is_hot(&add) { INK } else { FAINT }));
+            ui.zone(add, place).name(text).no_focus();
+        }
+    }
 }
 
 fn photo(ui: &mut Pen, app: &mut App, i: usize, r: Rect, needs: &mut Needs) {
@@ -712,7 +826,7 @@ fn folder(ui: &mut Pen, app: &mut App, i: usize, r: Rect, needs: &mut Needs) {
     let (hot, current, target) = (ui.is_hot(&act), app.current == Some(Tile::Folder(i)), app.target.as_ref() == Some(&act));
     let (w, made_for) = (app.data.tile.width(), mini_size(app, i));
     let one = &mut app.folders[i];
-    if one.glance.is_none() && !one.closed { needs.now.push(Task::Glance(one.id, one.entry.path.clone())); }
+    needs.now.extend(needs.glance(one));
     let body = r.inset(3.0);
     let background = if current { HOVER } else if hot { RAISED } else { PAGE };
     if current || hot { ui.c.fill(body, 8.0, background); }
@@ -755,7 +869,7 @@ fn details(ui: &mut Pen, app: &mut App, r: Rect, needs: &mut Needs) {
         Some(Tile::Folder(i)) => {
             let made_for = mini_size(app, i);
             let one = &mut app.folders[i];
-            if one.glance.is_none() && !one.closed { needs.now.push(Task::Glance(one.id, one.entry.path.clone())); }
+            needs.now.extend(needs.glance(one));
             mosaic(ui.c, one, pic, made_for, needs);
             ui.c.corners(pic, 6.0, PAGE);
             name = one.entry.name.clone();
@@ -791,12 +905,14 @@ fn details(ui: &mut Pen, app: &mut App, r: Rect, needs: &mut Needs) {
             all.push(("Folder", one.main().folder().to_owned()));
             let albums: Vec<&str> = app.data.albums.iter().filter(|album| album.photos.contains(&one.files)).map(|album| album.name.as_str()).collect();
             if !albums.is_empty() { all.push((if albums.len() == 1 { "Album" } else { "Albums" }, albums.join("\n"))); }
+            let people = app.data.people.names_in(one.path());
+            if !people.is_empty() { all.push((if people.len() == 1 { "Person" } else { "People" }, people.join("\n"))); }
             lines = all;
             let missing = app.info_small.1.is_none() && one.small.picture.is_none() && app.large.kept(one.id).is_none();
             note = if one.is_video() { app.video_note().to_owned() } else if !missing { String::new() }
                 else if one.main().online { "This photo is only in the cloud. View large to download it.".into() } else { "Windows can't show this file here.".into() };
         }
-        None => { ui.unclip(); return; }
+        Some(Tile::Person(_)) | None => { ui.unclip(); return; }
     }
 
     let mut y = pic.bottom() + 14.0;
@@ -996,7 +1112,7 @@ fn question(ui: &mut Pen, app: &mut App, all: Rect) {
     let (title, detail, wrong) = (font(22.0, INK).bold().wraps(), font(14.0, 0xFFA8A8A8).wraps().height(21.0), font(13.0, INK).wraps());
     let part = |c: &Canvas, text: &str, how, gap: f32| if text.is_empty() { 0.0 } else { c.measure(text, how, w).1 + gap };
     let error = ask.wrong.clone().unwrap_or_default();
-    let heights = [part(ui.c, &ask.title, title, 0.0), part(ui.c, &ask.detail, detail, 10.0), if ask.field.is_some() { 56.0 } else if ask.part.is_some() { 24.0 + ui.c.line(wrong) } else { 0.0 }, part(ui.c, &error, wrong, 10.0)];
+    let heights = [part(ui.c, &ask.title, title, 0.0), part(ui.c, &ask.detail, detail, 10.0), if ask.field.is_some() { 56.0 } else if ask.cutting.is_some() { CIRCLE + 24.0 } else if ask.part.is_some() { 24.0 + ui.c.line(wrong) } else { 0.0 }, part(ui.c, &error, wrong, 10.0)];
     let h = heights.iter().sum::<f32>() + 60.0 + 56.0;
     let card = all.middle(480.0, h);
     ui.c.card(card, 6.0, PANEL, STRONG_LINE);
@@ -1012,6 +1128,11 @@ fn question(ui: &mut Pen, app: &mut App, all: Rect) {
         field.draw(ui.c, r.cut(13.0, 1.0, 11.0, 1.0), ASK_FONT, focused, app.blink);
         ui.zone(Act::AskField, r).name(&ask.title).role(Role::Field).arrow();
     }
+    let mut ready = true;
+    if let Some(cutting) = &ask.cutting {
+        ready = cutting.frame.is_some();
+        cut_out(ui, cutting, Rect::new(x, y + 24.0, w, CIRCLE));
+    }
     if let Some(done) = ask.part {
         ui.c.text(&ask.progress(), Rect::new(x, y + 12.0, w, 0.0), wrong.color(QUIET));
         ui.meter(x, y + heights[2] - 4.0, w, done);
@@ -1022,11 +1143,40 @@ fn question(ui: &mut Pen, app: &mut App, all: Rect) {
     let mut left = x;
     if !ask.yes.is_empty() {
         let main = ui.button_size(ask.yes, Kind::Primary).0.max(108.0);
-        ui.button(Act::AskMain, Rect::new(x, y, main, 38.0), ask.yes, Kind::Primary, true);
+        ui.button(Act::AskMain, Rect::new(x, y, main, 38.0), ask.yes, Kind::Primary, ready);
         left += main + 8.0;
     }
     let side = ui.button_size(ask.no, Kind::Plain).0 + 12.0;
     ui.button(Act::AskSide, Rect::new(left, y, side, 38.0), ask.no, Kind::Plain, true);
+}
+
+/// A photo in its circle, where it can be moved, beside it how close it is and how it looks when it is small.
+fn cut_out(ui: &mut Pen, cutting: &Cutting, r: Rect) {
+    let round = |c: &Canvas, place: Rect| {
+        c.fill(place, place.w / 2.0, CONTROL);
+        let (Some(picture), Some(frame)) = (&cutting.picture, cutting.frame) else { return };
+        let (left, top, side) = frame.square(cutting.size);
+        let by = place.w / side;
+        c.clip(place);
+        c.picture(picture, Rect::new(place.x - left * by, place.y - top * by, cutting.size.0 * by, cutting.size.1 * by), 0, 1.0);
+        c.unclip();
+        c.corners(place, place.w / 2.0, PANEL);
+    };
+    let ready = cutting.frame.is_some();
+    let circle = Rect::new(ui.c.snap(r.x), ui.c.snap(r.y), CIRCLE, CIRCLE);
+    round(ui.c, circle);
+    ui.c.outline(circle.inset(-3.0), CIRCLE / 2.0 + 3.0, STRONG_LINE, 1.0);
+    ui.zone(Act::Cutout, circle).name("The photo in its circle. The arrow keys move it").role(Role::None).enabled(ready).no_focus().arrow();
+    let beside = r.cut(CIRCLE + 28.0, 0.0, 0.0, 0.0);
+    let (words, line) = (font(13.0, QUIET), 20.0);
+    let zoom = format!("{:.1}\u{d7}", cutting.zoom());
+    ui.c.label("Zoom", Rect::new(beside.x, r.y + 14.0, beside.w, line), words);
+    ui.c.label(&zoom, Rect::new(beside.x, r.y + 14.0, beside.w, line), words.right());
+    slider(ui, Act::CutZoom, Rect::new(beside.x, r.y + 38.0, beside.w, 22.0), cutting.part()).name(format!("Zoom, {zoom}")).enabled(ready);
+    ui.c.label("Small", Rect::new(beside.x, r.y + 80.0, 50.0, 40.0), words);
+    for (at, wide) in [(54.0, 40.0), (106.0, 24.0)] { round(ui.c, Rect::new(ui.c.snap(beside.x + at), ui.c.snap(r.y + 80.0 + (40.0 - wide) / 2.0), wide, wide)); }
+    let w = ui.button_size("Center", Kind::Plain).0;
+    ui.button(Act::CutCenter, Rect::new(beside.x, r.bottom() - 42.0, w, 32.0), "Center", Kind::Plain, ready).tip("Put the face in the middle again (0)");
 }
 
 fn menu(ui: &mut Pen, app: &mut App, all: Rect) {

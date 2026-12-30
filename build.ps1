@@ -13,7 +13,7 @@ Invoke-Cargo build --release --locked -p gallery-plus -p gallery-plus-setup
 $files = Join-Path $PSScriptRoot 'target\files'
 if (Test-Path $files) { Remove-Item $files -Recurse }
 New-Item $files -ItemType Directory | Out-Null
-Copy-Item target\release\GalleryPlus.exe, target\release\Uninstall.exe, THIRD-PARTY.txt $files
+Copy-Item target\release\GalleryPlus.exe, target\release\Uninstall.exe, models\*.onnx, THIRD-PARTY.txt $files
 Copy-Item LICENSE (Join-Path $files 'LICENSE.txt')
 
 $env:GALLERY_FILES = $files

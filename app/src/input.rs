@@ -1,8 +1,10 @@
 //! The mouse, the keyboard and the menus.
 
-use crate::app::{Act, AfterEvent, App, Edge, Focus, Pane, Scope, Show, Tile, Timer};
+use crate::app::{Act, AfterEvent, App, AskFor, Edge, Focus, Pane, Scope, Show, Tile, Timer};
+use crate::covers::Frame;
 use crate::data::{DETAILS, SIDE, Sort, TileSize};
 use crate::draw::NODE;
+use crate::hiding::PinStep;
 use crate::media::MediaFile;
 use kit::canvas::font;
 use kit::edit::Did;
@@ -22,7 +24,9 @@ pub enum Grab {
     Edge(Edge, f32),
     /// An album, where it was pressed, and whether it is on its way to another place.
     Album { id: u64, from: (f32, f32), moving: bool },
-    Stage, Seek, Volume, Text, Press,
+    /// The photo in a circle, where it was taken, and how it was placed then.
+    Cutout((f32, f32), Frame),
+    Stage, Seek, Volume, CutZoom, Text, Press,
 }
 
 /// Scrolling as in a browser: click the middle mouse button, then move away from that spot. The further, the faster.
@@ -51,6 +55,11 @@ pub enum Command {
     NewAlbum(Option<bool>),
     /// Full screen, a slideshow, and which program Windows opens photos with.
     Full, Slides, ChooseApp,
+    /// People: their names, whether they are shown, and where they are looked for.
+    Cover(u32), CoverHere, NewestCover(u32),
+    NamePerson(u32), HidePerson(u32, bool), NotPerson, LeaveOut(String), AddPeopleFolder, StopLooking, LookAgain, ShowHiddenPeople, ForgetPeople,
+    /// Folders out of sight: hidden or not, behind the PIN or not.
+    Hide(String, bool), Secure(String, bool), OpenSecure, Lock, ChangePin,
     TakeOut, OpenAlbum(u64), RenameAlbum(u64), DeleteAlbum(u64),
 }
 
@@ -87,7 +96,7 @@ impl App {
     /// Finds out anew what the mouse is on, because things may have moved under it.
     pub fn look_under_mouse(&mut self) {
         let hot = self.mouse.and_then(|(x, y)| self.hit(x, y)).filter(|zone| zone.enabled).map(|zone| zone.act.clone());
-        let held = matches!(self.grab, Some(Grab::Thumb(..) | Grab::Stage | Grab::Seek | Grab::Volume | Grab::Text | Grab::Edge(..) | Grab::Album { moving: true, .. })) || self.auto.is_some();
+        let held = matches!(self.grab, Some(Grab::Thumb(..) | Grab::Stage | Grab::Seek | Grab::Volume | Grab::CutZoom | Grab::Cutout(..) | Grab::Text | Grab::Edge(..) | Grab::Album { moving: true, .. })) || self.auto.is_some();
         if hot == self.hot || held { return; }
         self.hot = hot;
         self.dirty = true;
@@ -135,6 +144,8 @@ impl App {
             Some(Grab::Stage) => self.drag_to((x, y)),
             Some(Grab::Seek) => self.slide_to(&Act::Seek, x),
             Some(Grab::Volume) => self.slide_to(&Act::Volume, x),
+            Some(Grab::CutZoom) => self.slide_to(&Act::CutZoom, x),
+            Some(Grab::Cutout(from, frame)) => self.move_cutting(frame, x - from.0, y - from.1),
             Some(Grab::Text) => if let Some(canvas) = canvas {
                 match (&self.focus, &mut self.ask) { (Focus::Ask, Some(ask)) => if let Some(field) = &mut ask.field { field.drag(canvas, ASK_FONT, x) }, _ => self.search.drag(canvas, SEARCH_FONT, x) }
                 self.dirty = true;
@@ -173,7 +184,7 @@ impl App {
         let Some(rect) = self.zone(act).map(|zone| zone.rect) else { return };
         // The knob is 12 wide, and its middle is what counts.
         let part = ((x - rect.x - 6.0) / (rect.w - 12.0).max(1.0)).clamp(0.0, 1.0);
-        if *act == Act::Seek { self.seek(part) } else { self.set_volume(part) }
+        match act { Act::Seek => self.seek(part), Act::CutZoom => self.slide_cutting(part), _ => self.set_volume(part) }
     }
 
     /// Presses a mouse button. Says whether the window should keep hold of the mouse.
@@ -183,7 +194,7 @@ impl App {
         self.hide_tip();
         if self.auto.is_some() { self.stop_auto(); return false; }
         match button {
-            Button::Back => { if self.ask.is_none() { if self.menu.is_some() { self.menu = None } else if self.large.open { self.close_large() } else { self.go_back() } } return false; }
+            Button::Back => { if self.ask.is_none() { if self.menu.is_some() { self.menu = None } else if self.large.open { self.put_away() } else { self.go_back() } } return false; }
             Button::Forward => { if self.ask.is_none() && !self.large.open { self.go_forward(); } return false; }
             Button::Middle => return self.start_auto((x, y)),
             _ => {}
@@ -217,7 +228,8 @@ impl App {
                 if clicks.is_multiple_of(2) && !near { self.zoom((x, y)); }
                 else if clicks == 1 || near { self.take_hold((x, y)); self.grab = Some(Grab::Stage); return true; }
             }
-            Act::Seek | Act::Volume => { self.slide_to(&act, x); self.grab = Some(if act == Act::Seek { Grab::Seek } else { Grab::Volume }); return true; }
+            Act::Seek | Act::Volume | Act::CutZoom => { self.slide_to(&act, x); self.grab = Some(match act { Act::Seek => Grab::Seek, Act::CutZoom => Grab::CutZoom, _ => Grab::Volume }); return true; }
+            Act::Cutout => { let Some(frame) = self.cutting_frame() else { return false }; self.grab = Some(Grab::Cutout((x, y), frame)); return true; }
             Act::Thumb(pane) => { self.grab = Some(Grab::Thumb(pane, y, self.scrolls[pane as usize].at)); return true; }
             Act::Edge(edge) => {
                 if clicks == 2 {
@@ -312,7 +324,7 @@ impl App {
         self.hide_tip();
         self.stop_auto();
         self.dirty = true;
-        if self.ask.is_some() { return; }
+        if self.ask.is_some() { return self.wheel_cutting(notches); }
         if let Some(menu) = &mut self.menu && menu.most > 0.0 { menu.from = (menu.from - notches * 60.0).clamp(0.0, menu.most); return; }
         self.menu = None;
         if self.large.open && self.large.stage.contains(x, y) {
@@ -375,6 +387,13 @@ impl App {
             Act::Crumb(_) => if let Some(folder) = self.folder_of(&act) { self.open_folder(&folder, None); }
             Act::Scope(scope) => if scope != self.scope || self.large.open { self.open_scope(scope); }
             Act::ChooseFolder => self.after.push(AfterEvent::ChooseFolder),
+            Act::Pinned => self.toggle_pins(),
+            Act::FindPeople => self.turn_people_on(),
+            Act::PeopleFolders => { let at = self.zone(&act).map_or((0.0, 0.0), |zone| (zone.rect.x, zone.rect.bottom() + 6.0)); self.list_people_folders(at); }
+            Act::NamePerson(i) => { let who = self.persons[i].shown.who; self.ask_name(who); }
+            Act::Name => self.ask_name_here(),
+            Act::Lock => self.lock(),
+            Act::ChangePin => self.ask_pin(PinStep::Old),
             Act::Node(id) => self.open_node(id),
             Act::Expand(id) => self.toggle_node(id),
             Act::Forget => self.forget_missing(),
@@ -388,7 +407,7 @@ impl App {
                 if let Some(menu) = &mut self.menu { menu.at.1 -= menu.height() + 6.0; }
             }
             Act::TakeOut => self.take_out(false),
-            Act::Search => { self.focus = Focus::Search; self.search.select_all(); self.start_blinking(); }
+            Act::Search => if self.scope != Scope::Nothing { self.focus = Focus::Search; self.search.select_all(); self.start_blinking(); }
             Act::Reload => self.reload(),
             Act::Show(show) => { self.show = show; self.filter(false); }
             Act::Sort(sort) => self.set_sort(sort),
@@ -414,12 +433,12 @@ impl App {
                 if favorite { self.pop(act); }
             }
             Act::InfoTurn(by) | Act::Turn(by) => if let Some(photo) = self.chosen() { self.turn(&[photo], by); }
-            Act::ViewLarge => if self.large.open { self.close_large() } else { self.view() },
+            Act::ViewLarge => if self.large.open { self.put_away() } else { self.view() },
             Act::CopyRecipe => self.copy_recipe(),
             Act::Reveal => self.command(Command::Reveal, false),
             Act::Previous => self.step(-1),
             Act::Next => self.step(1),
-            Act::CloseLarge => self.close_large(),
+            Act::CloseLarge => self.put_away(),
             Act::Full => self.set_full(!self.full),
             Act::Slides => if self.slides { self.stop_slides() } else { self.start_slides() },
             Act::LargeSelect => if let Some(photo) = self.chosen() { self.toggle(photo); }
@@ -428,6 +447,7 @@ impl App {
             Act::Update => self.ask_to_update(),
             Act::AskMain => self.answer(true),
             Act::AskSide => self.answer(false),
+            Act::CutCenter => self.center_cutting(),
             Act::Menu(at) => {
                 let command = self.menu.as_ref().and_then(|menu| menu.items.get(at)).filter(|item| item.enabled).and_then(|item| item.command.clone());
                 if let Some(command) = command {
@@ -435,13 +455,13 @@ impl App {
                     if command == Command::AddToAlbum { self.choose_album(true, place) } else { self.command(command, true) }
                 }
             }
-            Act::Sheet | Act::InfoPicture | Act::Stage | Act::FilmBar | Act::Seek | Act::Volume | Act::AskPage | Act::AskField | Act::MenuPage | Act::Thumb(_) | Act::Track(_) | Act::Pane(_) | Act::Edge(_) => {}
+            Act::Sheet | Act::InfoPicture | Act::Stage | Act::FilmBar | Act::Seek | Act::Volume | Act::Cutout | Act::CutZoom | Act::AskPage | Act::AskField | Act::MenuPage | Act::Thumb(_) | Act::Track(_) | Act::Pane(_) | Act::Edge(_) => {}
         }
     }
 
     pub fn command(&mut self, command: Command, menu: bool) {
         match command {
-            Command::View => self.view(),
+            Command::View => if self.large.open { self.put_away() } else { self.view() },
             Command::Favorite => self.favorite_targets(menu),
             Command::Turn(by) => { let photos = self.targets(menu); self.turn(&photos, by); }
             Command::Cut => self.copy(true, menu),
@@ -452,7 +472,7 @@ impl App {
             Command::CopyPath => self.copy_path(menu),
             Command::GoToFolder => if let Some(photo) = self.chosen() { let file: MediaFile = self.photos[photo].main().clone(); self.open_folder(file.folder(), Some(file.path.clone())); }
             Command::OpenOutside => if let Some(photo) = self.chosen() { let path = self.photos[photo].path().to_owned(); self.after.push(AfterEvent::Open(path)); }
-            Command::Reveal => if let Some(path) = self.current_path() { crate::shell::reveal(path); }
+            Command::Reveal => if !matches!(self.current, Some(Tile::Person(_))) && let Some(path) = self.current_path() { crate::shell::reveal(path); }
             Command::Delete => self.ask_delete(menu),
             Command::Full => self.set_full(!self.full),
             Command::Slides => if self.slides { self.stop_slides() } else { self.start_slides() },
@@ -468,6 +488,24 @@ impl App {
             Command::PutInto(album, menu) => { let shots = self.shots(&self.targets(menu)); self.put_into(album, shots); }
             Command::NewAlbum(menu) => { let shots = self.shots(&menu.map_or_else(|| self.ticked(), |menu| self.targets(menu))); self.ask_new_album(shots); }
             Command::TakeOut => self.take_out(menu),
+            Command::NamePerson(who) => self.ask_name(who),
+            Command::Cover(who) => self.ask_cover_of(who),
+            Command::CoverHere => self.ask_cover_here(menu),
+            Command::NewestCover(who) => self.use_newest_cover(who),
+            Command::HidePerson(who, hidden) => self.hide_person(who, hidden),
+            Command::NotPerson => self.not_person(menu),
+            Command::LeaveOut(folder) => self.leave_out_folder(&folder),
+            Command::AddPeopleFolder => self.choose_people_folder(),
+            Command::StopLooking => self.stop_finding(),
+            Command::LookAgain => self.find_people(),
+            Command::ShowHiddenPeople => { self.finding.all = !self.finding.all; self.filter(false); self.describe(); }
+            Command::ForgetPeople => self.ask("Forget all people?".into(), "Their names are gone then, too, and nobody is looked for any more. The photos stay as they are.".into(), "Forget", None, AskFor::ForgetPeople),
+            Command::Hide(folder, hidden) => self.set_hidden(&folder, hidden),
+            Command::Secure(folder, true) => self.ask_secure(folder),
+            Command::Secure(folder, false) => self.make_open(&folder),
+            Command::OpenSecure => self.open_scope(Scope::Secure),
+            Command::Lock => self.lock(),
+            Command::ChangePin => self.ask_pin(PinStep::Old),
             Command::OpenAlbum(id) => self.open_scope(Scope::Album(id)),
             Command::RenameAlbum(id) => self.ask_rename_album(id),
             Command::DeleteAlbum(id) => self.ask_delete_album(id),
@@ -486,9 +524,16 @@ impl App {
             Act::Tile(tile @ Tile::Folder(i)) => {
                 let folder = self.folders[*i].entry.path.clone();
                 self.choose(*tile, true);
-                vec![item("Open", "Enter", Command::View), item(self.pin_text(&folder), "", Command::Pin(folder)), line(),
-                    item("Rename", "F2", Command::Rename), item("Copy path", "Ctrl+Shift+C", Command::CopyPath), item("Show in File Explorer", "", Command::Reveal), line(), item("Delete", "Del", Command::Delete)]
+                let mut items = vec![item("Open", "Enter", Command::View)];
+                if self.scope == Scope::Secure { items.push(item("Take out of secure folders", "", Command::Secure(folder.clone(), false))); }
+                if !self.data.veil.secures(&folder) { items.push(item(self.pin_text(&folder), "", Command::Pin(folder.clone()))); }
+                if self.can_hide(&folder) { items.extend([line(), item("Hide", "", Command::Hide(folder.clone(), true))]); }
+                if self.can_secure(&folder) { items.push(item("Add to secure folders", "", Command::Secure(folder, true))); }
+                items.extend([line(), item("Rename", "F2", Command::Rename), item("Copy path", "Ctrl+Shift+C", Command::CopyPath), item("Show in File Explorer", "", Command::Reveal), line(), item("Delete", "Del", Command::Delete)]);
+                items
             }
+            Act::Tile(tile @ Tile::Person(i)) => { self.choose(*tile, true); self.person_menu(*i) }
+            Act::NamePerson(i) => { self.choose(Tile::Person(*i), true); self.person_menu(*i) }
             Act::Tile(Tile::Photo(_)) | Act::Tick(_) | Act::Love(_) | Act::Stage | Act::InfoPicture => {
                 let tile = match act { Act::Tick(i) | Act::Love(i) => Some(Tile::Photo(*i)), Act::Tile(tile) => Some(*tile), _ => self.current };
                 let Some(tile @ Tile::Photo(_)) = tile else { return };
@@ -500,6 +545,7 @@ impl App {
                     item(if self.full { "Leave full screen" } else { "Full screen" }, "F11", Command::Full), item(if self.slides { "Stop the slideshow" } else { "Slideshow" }, "S", Command::Slides), line(),
                     item(if all { "Remove from favorites" } else { "Add to favorites" }, "F", Command::Favorite), item("Add to album", "A", Command::AddToAlbum)];
                 if in_album { items.push(item("Remove from album", "Del", Command::TakeOut)); }
+                if let Scope::Person(_) = self.scope { items.extend([when(photos.len() == 1, item("Change cover image", "", Command::CoverHere)), item("Not this person", "", Command::NotPerson)]); }
                 items.extend([line(),
                     item("Turn left", "Shift+R", Command::Turn(3)), item("Turn right", "R", Command::Turn(1)), line(),
                     item("Cut", "Ctrl+X", Command::Cut), item("Copy", "Ctrl+C", Command::Copy), item("Move to", "", Command::MoveTo), item("Copy to", "", Command::CopyTo), line(),
@@ -513,15 +559,27 @@ impl App {
             }
             Act::Node(id) | Act::Expand(id) => {
                 let Some(folder) = self.folder_of(act) else { return };
-                vec![item("Open", "", Command::OpenNode(*id)), item(self.pin_text(&folder), "", Command::Pin(folder.clone())), item("Show in File Explorer", "", Command::RevealFolder(folder))]
+                let mut items = Vec::new();
+                if self.data.veil.hides(&folder) { items.push(item("Unhide", "", Command::Hide(folder.clone(), false))); }
+                else {
+                    items.extend([item("Open", "", Command::OpenNode(*id)), item(self.pin_text(&folder), "", Command::Pin(folder.clone()))]);
+                    if self.can_hide(&folder) { items.extend([line(), item("Hide", "", Command::Hide(folder.clone(), true))]); }
+                    if self.can_secure(&folder) { items.push(item("Add to secure folders", "", Command::Secure(folder.clone(), true))); }
+                    items.push(line());
+                }
+                items.push(item("Show in File Explorer", "", Command::RevealFolder(folder)));
+                items
             }
+            Act::Scope(Scope::Secure) => vec![item("Open", "", Command::OpenSecure), when(self.unlocked, item("Lock", "", Command::Lock)), item("Change PIN", "", Command::ChangePin)],
             Act::Scope(Scope::Album(id)) => vec![item("Open", "", Command::OpenAlbum(*id)), item("Rename", "", Command::RenameAlbum(*id)), line(), item("Delete the album", "", Command::DeleteAlbum(*id))],
             Act::Sheet | Act::Pane(Pane::Sheet) if let Scope::Album(id) = self.scope => vec![when(self.can_paste(), item("Paste", "Ctrl+V", Command::Paste)), when(!self.tiles.is_empty(), item("Select all", "Ctrl+A", Command::SelectAll)),
                 item("Reload", "F5", Command::Reload), line(), item("Rename the album", "", Command::RenameAlbum(id)), item("Delete the album", "", Command::DeleteAlbum(id))],
-            Act::Sheet | Act::Pane(Pane::Sheet) => {
-                let here = self.scope != Scope::Favorites && !self.folder.is_empty();
+            Act::Sheet | Act::Pane(Pane::Sheet) if self.scope == Scope::People => { if self.finding.on { self.list_people_folders(at); } return; }
+            Act::Sheet | Act::Pane(Pane::Sheet) if self.scope == Scope::Secure => vec![item("Reload", "F5", Command::Reload), line(), item("Lock", "", Command::Lock), item("Change PIN", "", Command::ChangePin)],
+            Act::Sheet | Act::Pane(Pane::Sheet) if self.scope != Scope::Nothing => {
+                let here = !self.scope.is_gathered();
                 vec![when(self.can_paste(), item("Paste", "Ctrl+V", Command::Paste)), when(here, item("New folder", "Ctrl+Shift+N", Command::NewFolder)),
-                    when(here, item(self.pin_text(&self.folder), "", Command::Pin(self.folder.clone()))), item("Reload", "F5", Command::Reload), line(),
+                    when(here && !self.data.veil.secures(&self.folder), item(self.pin_text(&self.folder), "", Command::Pin(self.folder.clone()))), item("Reload", "F5", Command::Reload), line(),
                     when(here, item("Show in File Explorer", "", Command::RevealFolder(self.folder.clone())))]
             }
             _ => return,
@@ -594,13 +652,13 @@ impl App {
         if self.focus == Focus::Search && !alt { return self.search_key(key, ctrl, shift); }
         match key {
             VK_ESCAPE if self.full => self.set_full(false),
-            VK_ESCAPE if self.large.open => self.close_large(),
+            VK_ESCAPE if self.large.open => self.put_away(),
             VK_F5 => self.reload(),
             VK_F if ctrl && !shift => { self.close_large(); self.run(Act::Search); }
             VK_UP if alt => self.go_up(),
-            VK_LEFT if alt => if self.large.open { self.close_large() } else { self.go_back() },
+            VK_LEFT if alt => if self.large.open { self.put_away() } else { self.go_back() },
             VK_RIGHT if alt => if !self.large.open { self.go_forward(); },
-            VK_BROWSER_BACK => if self.large.open { self.close_large() } else { self.go_back() },
+            VK_BROWSER_BACK => if self.large.open { self.put_away() } else { self.go_back() },
             VK_BROWSER_FORWARD => if !self.large.open { self.go_forward(); },
             VK_BACK if !self.large.open => self.go_up(),
             VK_Z if ctrl => self.undo(),
@@ -608,6 +666,7 @@ impl App {
             VK_N if ctrl && shift => self.ask_new_folder(),
             VK_APPS => self.open_menu_here(),
             VK_F10 if shift => self.open_menu_here(),
+            VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN if self.current.is_none() && !self.tiles.is_empty() => self.choose(self.tiles[0], true),
             _ if self.current.is_some() && !alt => { if !self.tile_key(key, ctrl, shift) { return false; } }
             _ => return false,
         }
@@ -645,7 +704,7 @@ impl App {
             VK_DELETE => if matches!(self.scope, Scope::Album(_)) { self.take_out(false) } else { self.ask_delete(false) },
             VK_SPACE if large && self.large.film_path.is_some() => self.play_or_pause(),
             VK_SPACE => match self.chosen() { Some(photo) => self.toggle(photo), None => return false },
-            VK_RETURN => if large { self.close_large() } else { self.view() },
+            VK_RETURN => if large { self.put_away() } else { self.view() },
             VK_ESCAPE if self.photos.iter().any(|photo| photo.selected) => self.clear_selection(),
             _ => return false,
         }
@@ -669,6 +728,7 @@ impl App {
         match key {
             VK_ESCAPE => self.answer(false),
             VK_RETURN => self.answer(true),
+            _ if self.cutting_key(key) => {}
             _ => {
                 let window = self.window;
                 let Some(field) = self.ask.as_mut().and_then(|ask| ask.field.as_mut()) else { return false };

@@ -83,6 +83,7 @@ impl Shell {
         const SCROLL: [u16; 3] = [32652, 32655, 32656];
         if let Some(auto) = &self.app.auto { return PCWSTR(SCROLL[if auto.speed == 0.0 { 0 } else if auto.speed < 0.0 { 1 } else { 2 }] as usize as *const u16); }
         if matches!(self.app.grab, Some(Grab::Stage)) { return if self.app.large.dragging { IDC_SIZEALL } else { IDC_ARROW }; }
+        if matches!(self.app.grab, Some(Grab::Cutout(..))) || self.app.grab.is_none() && self.app.hot == Some(Act::Cutout) { return IDC_SIZEALL; }
         if matches!(self.app.grab, Some(Grab::Edge(..))) || self.app.grab.is_none() && matches!(self.app.hot, Some(Act::Edge(_))) { return IDC_SIZEWE; }
         match self.app.hot.as_ref().and_then(|act| self.app.zone(act)) { Some(zone) if zone.role == Role::Field => IDC_IBEAM, Some(zone) if zone.hand => IDC_HAND, _ => IDC_ARROW }
     }
@@ -226,7 +227,7 @@ fn settle(window: HWND) {
         // Nobody touches the mouse while watching, and the screen stays on anyway.
         let awake = app.slides || app.large.is_playing();
         if awake != shell.awake { shell.awake = awake; unsafe { SetThreadExecutionState(if awake { ES_CONTINUOUS | ES_DISPLAY_REQUIRED } else { ES_CONTINUOUS }); } }
-        let title = format!("{} - Gallery+", app.title());
+        let title = match app.title() { name if name.is_empty() => "Gallery+".to_owned(), name => format!("{name} - Gallery+") };
         let changed = shell.title != title;
         if changed { shell.title.clone_from(&title); }
         unsafe {
@@ -252,6 +253,10 @@ fn outside(window: HWND, event: AfterEvent) {
         AfterEvent::ChooseFolder => {
             let start = with(|shell| shell.app.folder.clone());
             if let Some(folder) = choose_folder(window, "Choose a folder with photos", start.as_deref()) { with(|shell| shell.app.open_folder(&folder, None)); }
+        }
+        AfterEvent::ChoosePeople => {
+            let start = with(|shell| shell.app.folder.clone());
+            if let Some(folder) = choose_folder(window, "Choose a folder to look for people in", start.as_deref()) { with(|shell| shell.app.add_people_folder(folder)); }
         }
         AfterEvent::SendTo { shots, moving } => {
             let start = with(|shell| shell.app.folder.clone());
@@ -322,8 +327,11 @@ fn handle(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
         WM_GETOBJECT if lparam.0 as i32 == UiaRootObjectId => return Some(kit::access::answer(window, wparam, lparam, &access::Screen)),
         WM_ERASEBKGND => return Some(LRESULT(1)),
         WM_SIZE => {
-            if wparam.0 as u32 == SIZE_MINIMIZED { return done; }
             with(|shell| {
+                // Out of sight, the secure folders only stay open for a while.
+                let on_screen = wparam.0 as u32 != SIZE_MINIMIZED;
+                shell.app.mind_secure(on_screen);
+                if !on_screen { return; }
                 let size = ((lparam.0 & 0xFFFF) as u32, (lparam.0 >> 16 & 0xFFFF) as u32);
                 shell.app.close_menu();
                 shell.app.unzoom(false);
@@ -427,7 +435,7 @@ fn files_in(data: &IDataObject) -> Vec<String> {
 /// What would happen here: the folder or album that takes the files, and how. Marks it, too.
 pub fn drop_at(app: &mut App, x: f32, y: f32, files: &[String], ctrl: bool, shift: bool, may_move: bool) -> (Effect, Goal) {
     let act = app.hit(x, y).map(|zone| zone.act.clone()).filter(|_| app.job.is_none() && app.ask.is_none() && app.menu.is_none());
-    let folder = act.as_ref().and_then(|act| app.folder_of(act));
+    let folder = act.as_ref().and_then(|act| app.folder_of(act)).filter(|folder| !app.data.veil.hides(folder));
     let onto_sheet = matches!(act, Some(Act::Sheet | Act::Tile(Tile::Photo(_)) | Act::Tick(_) | Act::Love(_)));
     let album = match act { Some(Act::Scope(Scope::Album(id))) => Some(id), _ => match app.scope { Scope::Album(id) if onto_sheet => Some(id), _ => None } };
     let (effect, target) = match (album.and_then(|id| app.data.album(id)), folder) {
@@ -519,6 +527,33 @@ mod tests {
     use crate::checks::Bench;
     use crate::media::{exists, join};
     use crate::samples;
+
+    #[test]
+    fn a_minimized_window_locks_after_a_while() {
+        use crate::app::Timer;
+        let work = samples::scratch("minimized");
+        let ours = join(&samples::trip(&work), "Temples");
+        let mut bench = Bench::open(&work, &work, (1440, 850), 1.0);
+        bench.app.data.vault.set_pin("2580").unwrap();
+        bench.app.data.secure(&ours, true).unwrap();
+        bench.app.unlocked = true;
+        bench.app.open_folder(&ours, None);
+        bench.settle();
+        let window = stand_in(bench);
+        let left = || with(|shell| shell.app.time_until(Timer::Lock)).unwrap();
+        let put_away = || handle(window, WM_SIZE, WPARAM(SIZE_MINIMIZED as usize), LPARAM(0));
+        assert_eq!(left(), None);
+        put_away();
+        assert!(left().is_some_and(|left| (100_000..=120_000).contains(&left)));
+        handle(window, WM_SIZE, WPARAM(SIZE_RESTORED as usize), LPARAM(850 << 16 | 1440));
+        assert!(left().is_none() && with(|shell| shell.app.unlocked && shell.app.folder == ours).unwrap(), "whoever comes back in time isn't asked");
+        put_away();
+        with(|shell| shell.app.set(Timer::Lock, 0));
+        handle(window, WM_TIMER, WPARAM(TIMER), LPARAM(0));
+        assert!(with(|shell| !shell.app.unlocked && shell.app.folder != ours && shell.app.photos.is_empty()).unwrap());
+        drop(stand_out());
+        unsafe { let _ = DestroyWindow(window); }
+    }
 
     #[test]
     fn files_are_dropped_as_windows_does_it() {

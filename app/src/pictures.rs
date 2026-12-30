@@ -1,5 +1,6 @@
 //! Turns files into pictures, as small as they are needed. Never on the window's own thread.
 
+use crate::covers::{CLOSEST, Cut};
 use crate::media::{Kind, MediaFile};
 use crate::meta::{self, Info};
 use crate::shell;
@@ -308,6 +309,30 @@ pub fn load(file: &MediaFile, shape: Shape, wanted: &dyn Fn() -> bool) -> Loaded
     }
 }
 
+/// A photo as somebody looks at it, turned the way the user wants it. Nothing of it moves.
+pub fn upright(file: &MediaFile, turn: u8, side: u32) -> Option<Pixels> {
+    if matches!(file.kind, Kind::Video | Kind::None) || file.size > LARGEST { return None; }
+    let original = read(file, &|| true).ok()?;
+    let orientation = if file.kind == Kind::Picture { 1 } else { meta::read(&original.data).map_or(1, |info| info.orientation) };
+    let (picture, _) = Original { orientation, ..original }.decode(Shape::Fit(side, side)).ok()?;
+    Some(turned(picture, [1, 6, 3, 8][turn as usize % 4]))
+}
+
+/// The part of a photo that stands for somebody, as a square of this size.
+pub fn cover(file: &MediaFile, turn: u8, cut: &Cut, side: u32) -> Option<Pixels> {
+    // How large the photo has to be for that. Until it is there, its shape isn't known.
+    let zoom = match cut { Cut::Chosen(frame) => frame.zoom, Cut::Face { place: [_, _, w, h], alone } => 1.0 / (w.max(*h) * Cut::around(*alone)).max(0.01) }.clamp(1.0, CLOSEST);
+    let photo = upright(file, turn, (side as f32 * zoom * 1.8).clamp(256.0, 4096.0) as u32)?;
+    let size = (photo.w as f32, photo.h as f32);
+    let (left, top, square) = cut.frame(size).square(size);
+    let (left, top) = (left as usize, top as usize);
+    let (row, line) = (photo.w as usize * 4, (square as usize).max(1) * 4);
+    let data: Vec<u8> = photo.data.chunks_exact(row).skip(top).take(line / 4).flat_map(|points| &points[left * 4..left * 4 + line]).copied().collect();
+    let cut = Pixels { w: (line / 4) as u32, h: (data.len() / line) as u32, data };
+    let side = side.min(cut.w).max(1);
+    shrink(cut, (side, side)).ok()
+}
+
 /// A RAF holds a finished JPEG near its start, so the rest of that file is never read.
 fn read(file: &MediaFile, wanted: &dyn Fn() -> bool) -> io::Result<Original> {
     let mut stream = open(&file.path)?;
@@ -412,7 +437,7 @@ mod tests {
     fn probe() {
         let folder = std::env::var("GALLERY_PROBE").unwrap();
         let clock = std::time::Instant::now();
-        let shots = crate::media::list_deep(&folder, &Default::default(), &|_| {}).unwrap().shots;
+        let shots = crate::media::list_deep(&folder, &Default::default(), &Default::default(), &|_| {}).unwrap().shots;
         println!("{} photos listed in {:?}", shots.len(), clock.elapsed());
         let mut kinds: std::collections::BTreeMap<String, Vec<MediaFile>> = Default::default();
         for file in shots.into_iter().flatten() { let some = kinds.entry(file.extension().to_lowercase()).or_default(); if some.len() < 16 { some.push(file); } }

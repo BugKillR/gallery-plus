@@ -32,7 +32,7 @@ pub struct Places {
     pub folder: PathBuf,
     pub desktop: PathBuf,
     pub start_menu: PathBuf,
-    /// What the app itself remembers: favorites, albums, turned photos, pinned folders, settings and log. Installing never touches it.
+    /// What the app itself remembers: favorites, albums, people, turned photos, pinned, hidden and secure folders, settings and log. Installing never touches it.
     pub data: PathBuf,
     /// The entry in Windows' list of installed apps.
     pub key: String,
@@ -225,7 +225,7 @@ impl Installation {
         Ok(())
     }
 
-    /// With the data, the favorites, albums, turned photos, pinned folders, settings and the log are forgotten, too. Photos and videos always stay.
+    /// With the data, the favorites, albums, people, turned photos, pinned, hidden and secure folders, settings and the log are forgotten, too. Photos and videos always stay.
     pub fn remove(&self, with_data: bool) -> Result<()> {
         require_closed(&self.folder)?;
         clear_leftovers();
@@ -250,11 +250,11 @@ impl Installation {
 
 /// Whether the app wrote a file of this name into its data folder. Each may also be there as it was before the last change, or as it was found damaged.
 fn is_data(name: &str) -> bool {
-    name == "log.txt" || ["favorites", "turns", "pins", "settings"].iter().any(|file| name.strip_prefix(file).is_some_and(is_state))
+    matches!(name, "log.txt" | "faces.bin" | "faces.bin.new" | "people.lock") || ["favorites", "turns", "pins", "settings", "hidden", "secure", "people"].iter().any(|file| name.strip_prefix(file).is_some_and(is_state))
 }
 
 /// What follows the name of a file with data.
-fn is_state(rest: &str) -> bool { rest.strip_prefix(".json").is_some_and(|rest| matches!(rest, "" | ".bak" | ".new") || rest.starts_with(".damaged-")) }
+fn is_state(rest: &str) -> bool { rest.strip_prefix(".json").is_some_and(|rest| matches!(rest, "" | ".bak" | ".new") || rest.starts_with(".damaged")) }
 
 /// Albums have numbers for names.
 fn after_number(name: &str) -> Option<&str> { let rest = name.trim_start_matches(|letter: char| letter.is_ascii_digit()); (rest.len() < name.len()).then_some(rest) }

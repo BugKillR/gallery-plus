@@ -23,6 +23,8 @@ pub struct Edit {
     /// Whether the last change was plain typing, which is undone as a whole.
     typing: bool,
     most: usize,
+    /// For a PIN: takes only digits, shows dots, and hands nothing to the clipboard.
+    secret: bool,
     origin: f32,
     /// Where the caret was last drawn, from the window's corner.
     pub caret_at: (f32, f32),
@@ -31,12 +33,17 @@ pub struct Edit {
 impl Edit {
     pub fn new(most: usize) -> Self { Edit { most, ..Default::default() } }
 
+    pub fn secret(most: usize) -> Self { Edit { most, secret: true, ..Default::default() } }
+
     pub fn text(&self) -> &str { &self.text }
+    /// What people may see of it.
+    pub fn shown(&self) -> std::borrow::Cow<'_, str> { if self.secret { "\u{2022}".repeat(self.units.len()).into() } else { self.text.as_str().into() } }
+    fn may_have(&self, unit: u16) -> bool { !self.secret || (b'0' as u16..=b'9' as u16).contains(&unit) }
     pub fn is_empty(&self) -> bool { self.units.is_empty() }
 
     /// Starts over with this text, all of it selected.
     pub fn set(&mut self, text: &str) {
-        self.units = text.encode_utf16().take(self.most).collect();
+        self.units = text.encode_utf16().filter(|&unit| self.may_have(unit)).take(self.most).collect();
         self.undo.clear();
         self.scroll = 0.0;
         self.typing = false;
@@ -69,7 +76,7 @@ impl Edit {
     }
 
     pub fn insert(&mut self, text: &str) -> Did {
-        let units: Vec<u16> = text.chars().filter(|letter| !letter.is_control()).collect::<String>().encode_utf16().collect();
+        let units: Vec<u16> = text.chars().filter(|letter| !letter.is_control()).collect::<String>().encode_utf16().filter(|&unit| self.may_have(unit)).collect();
         self.change(self.chosen(), &units, false)
     }
 
@@ -77,7 +84,7 @@ impl Edit {
     pub fn letter(&mut self, unit: u16) -> Did {
         if (0xD800..0xDC00).contains(&unit) { self.half = Some(unit); return Did::Nothing; }
         let units = match self.half.take() { Some(half) if (0xDC00..0xE000).contains(&unit) => vec![half, unit], _ => vec![unit] };
-        if units.len() == 1 && (unit < 32 || unit == 127 || (0xDC00..0xE000).contains(&unit)) { return Did::Nothing; }
+        if units.len() == 1 && (unit < 32 || unit == 127 || (0xDC00..0xE000).contains(&unit)) || !units.iter().all(|&unit| self.may_have(unit)) { return Did::Nothing; }
         self.change(self.chosen(), &units, true)
     }
 
@@ -117,7 +124,7 @@ impl Edit {
             VK_DELETE if !shift => return if chosen.is_empty() { self.change(self.caret..self.after(self.caret, ctrl), &[], false) } else { self.change(chosen, &[], false) },
             VK_A if ctrl => { self.select_all(); return Did::Moved; }
             VK_C | VK_X | VK_INSERT | VK_DELETE if (ctrl || key == VK_DELETE) && !chosen.is_empty() => {
-                if !copy_text(window, &self.chosen_text()) { return Did::Nothing; }
+                if self.secret || !copy_text(window, &self.chosen_text()) { return Did::Nothing; }
                 return if matches!(key, VK_X | VK_DELETE) { self.change(chosen, &[], false) } else { Did::Nothing };
             }
             VK_V | VK_INSERT if ctrl || shift => {
@@ -140,7 +147,7 @@ impl Edit {
 
     /// A click. The second one in a row takes the word, the third everything.
     pub fn press(&mut self, canvas: &Canvas, font: Font, x: f32, clicks: u32, shift: bool) {
-        let at = canvas.letter_at(&self.text, font, x - self.origin).min(self.units.len());
+        let at = canvas.letter_at(&self.shown(), font, x - self.origin).min(self.units.len());
         self.typing = false;
         match clicks {
             1 => { self.caret = at; if !shift { self.anchor = at; } }
@@ -153,12 +160,13 @@ impl Edit {
         }
     }
 
-    pub fn drag(&mut self, canvas: &Canvas, font: Font, x: f32) { self.caret = canvas.letter_at(&self.text, font, x - self.origin).min(self.units.len()); }
+    pub fn drag(&mut self, canvas: &Canvas, font: Font, x: f32) { self.caret = canvas.letter_at(&self.shown(), font, x - self.origin).min(self.units.len()); }
 
     /// Draws the text in the middle of a place's height, scrolled so that the caret can be seen.
     pub fn draw(&mut self, canvas: &Canvas, r: Rect, font: Font, focused: bool, blink: bool) {
-        let caret = canvas.place_of(&self.text, font, self.caret);
-        let all = canvas.width(&self.text, font);
+        let text = self.shown().into_owned();
+        let caret = canvas.place_of(&text, font, self.caret);
+        let all = canvas.width(&text, font);
         self.scroll = self.scroll.min((all + 2.0 - r.w).max(0.0)).min(caret).max(caret + 2.0 - r.w).max(0.0);
         self.origin = r.x - self.scroll;
         let h = canvas.line(font);
@@ -166,10 +174,10 @@ impl Edit {
         canvas.clip(Rect::new(r.x - 1.0, r.y, r.w + 2.0, r.h));
         let chosen = self.chosen();
         if focused && !chosen.is_empty() {
-            let (from, to) = (canvas.place_of(&self.text, font, chosen.start), canvas.place_of(&self.text, font, chosen.end));
+            let (from, to) = (canvas.place_of(&text, font, chosen.start), canvas.place_of(&text, font, chosen.end));
             canvas.fill(Rect::new(self.origin + from, top, to - from, h), 0.0, 0xFF4A4A4A);
         }
-        canvas.text(&self.text, Rect::new(self.origin, top, 100_000.0, h), Font { wraps: false, ..font });
+        canvas.text(&text, Rect::new(self.origin, top, 100_000.0, h), Font { wraps: false, ..font });
         if focused && blink { canvas.fill(Rect::new(canvas.snap(self.origin + caret), top, canvas.thin(), h), 0.0, theme::WHITE); }
         canvas.unclip();
         self.caret_at = (self.origin + caret, top);
@@ -203,5 +211,17 @@ mod tests {
         press(&mut edit, VK_DELETE, true, false);
         assert_eq!(edit.text(), "one\u{1F4F7}");
         assert_eq!(edit.letter(27), Did::Nothing);
+    }
+
+    #[test]
+    fn a_pin_stays_unseen() {
+        let mut edit = Edit::secret(4);
+        for letter in "2a5\u{1F4F7}80".encode_utf16() { edit.letter(letter); }
+        assert_eq!((edit.text(), &*edit.shown()), ("2580", "\u{2022}\u{2022}\u{2022}\u{2022}"));
+        edit.select_all();
+        assert_eq!(press(&mut edit, VK_X, true, false), Did::Nothing);
+        assert_eq!(edit.text(), "2580", "it can't be cut out");
+        edit.insert("1 2-3");
+        assert_eq!(edit.text(), "123");
     }
 }
