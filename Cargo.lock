@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "gallery-plus"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "kit",
  "windows-core",
@@ -13,14 +13,14 @@ dependencies = [
 
 [[package]]
 name = "gallery-plus-setup"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "kit",
 ]
 
 [[package]]
 name = "kit"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "windows",
  "windows-core",

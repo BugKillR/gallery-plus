@@ -41,7 +41,9 @@ const TIMER: usize = 1;
 
 pub struct Shell { pub app: App, pub canvas: Canvas, title: String, clicks: (u32, Instant, (f32, f32), Option<Button>), tracked: bool, broken: u32,
     /// Where the window was before it filled the screen, and whether the screen may not go dark.
-    before: Option<WINDOWPLACEMENT>, awake: bool }
+    before: Option<WINDOWPLACEMENT>, awake: bool,
+    /// Whether the app holds on to the mouse. While the window is moved or resized, Windows does, and must not be disturbed.
+    caught: bool }
 
 /// Marks what one window of the app tells another one: which photo to open.
 const OPEN: usize = 0x47_50_31;
@@ -74,7 +76,7 @@ impl Shell {
         let again = which == Some(button) && when.elapsed() < time && (x - at.0).abs() <= w && (y - at.1).abs() <= w;
         let clicks = if again { before + 1 } else { 1 };
         self.clicks = (clicks, Instant::now(), (x, y), Some(button));
-        if self.app.mouse_down(x, y, button, clicks, held(), Some(&self.canvas)) { unsafe { SetCapture(self.app.window); } }
+        if self.app.mouse_down(x, y, button, clicks, held(), Some(&self.canvas)) { unsafe { SetCapture(self.app.window); } self.caught = true; }
     }
 
     /// The mouse pointer for what is below it.
@@ -133,7 +135,7 @@ pub fn run(data: Data, folder: Option<String>) -> Result<()> {
         post.aim(window);
         let graphics = graphics.join().unwrap_or_else(|_| Graphics::open())?;
         let canvas = Canvas::new(graphics, Some(window), client_size(window), scale)?;
-        SHELL.with(|shell| *shell.borrow_mut() = Some(Shell { app, canvas, title: String::new(), clicks: (0, Instant::now(), (0.0, 0.0), None), tracked: false, broken: 0, before: None, awake: false }));
+        SHELL.with(|shell| *shell.borrow_mut() = Some(Shell { app, canvas, title: String::new(), clicks: (0, Instant::now(), (0.0, 0.0), None), tracked: false, broken: 0, before: None, awake: false, caught: false }));
 
         // Waits a moment for the folder, so that the window doesn't open empty.
         while with(|shell| { shell.app.pump(); shell.app.tick(); shell.app.is_holding() }) == Some(true) { MsgWaitForMultipleObjects(None, false, 5, QS_ALLINPUT); }
@@ -232,7 +234,7 @@ fn settle(window: HWND) {
         if changed { shell.title.clone_from(&title); }
         unsafe {
             if app.dirty || app.moving { let _ = InvalidateRect(Some(window), None, false); }
-            if app.auto.is_none() && app.grab.is_none() && GetCapture() == window { let _ = ReleaseCapture(); }
+            if shell.caught && app.auto.is_none() && app.grab.is_none() { shell.caught = false; if GetCapture() == window { let _ = ReleaseCapture(); } }
         }
         (std::mem::take(&mut app.after), app.next_timer(), changed.then_some(title))
     }) else { return };
@@ -372,7 +374,7 @@ fn handle(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
         WM_XBUTTONDOWN => { with(|shell| shell.press(if wparam.0 >> 16 & 0xFFFF == 1 { Button::Back } else { Button::Forward }, lparam)); result = Some(LRESULT(1)); }
         WM_LBUTTONUP => { with(|shell| { let (x, y) = shell.place(lparam); shell.app.mouse_up(x, y, Button::Left); shell.show_cursor(); }); }
         WM_MBUTTONUP => { with(|shell| { let (x, y) = shell.place(lparam); shell.app.mouse_up(x, y, Button::Middle); shell.show_cursor(); }); }
-        WM_CAPTURECHANGED => { with(|shell| if shell.app.grab.is_some() || shell.app.auto.is_some() { shell.app.mouse_lost(); }); }
+        WM_CAPTURECHANGED => { with(|shell| { shell.caught = false; if shell.app.grab.is_some() || shell.app.auto.is_some() { shell.app.mouse_lost(); } }); }
         WM_MOUSEWHEEL => { with(|shell| { let (x, y) = from_screen(window, lparam, shell.canvas.scale); shell.app.wheel(x, y, (wparam.0 >> 16) as i16 as f32 / 120.0, Held { ctrl: wparam.0 & MK_CONTROL.0 as usize != 0, ..held() }); }); }
         WM_MOUSEHWHEEL => { with(|shell| if shell.app.large.open && shell.app.ask.is_none() { shell.app.tilt((wparam.0 >> 16) as i16 as f32); }); }
         WM_SETCURSOR => {
@@ -509,7 +511,7 @@ pub fn stand_in(bench: crate::checks::Bench) -> HWND {
     let window = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("Checks"), WINDOW_STYLE(0), 0, 0, 1440, 850, Some(HWND_MESSAGE), None, None, None).unwrap() };
     let crate::checks::Bench { mut app, canvas } = bench;
     app.window = window;
-    SHELL.with(|shell| *shell.borrow_mut() = Some(Shell { app, canvas, title: String::new(), clicks: (0, Instant::now(), (0.0, 0.0), None), tracked: false, broken: 0, before: None, awake: false }));
+    SHELL.with(|shell| *shell.borrow_mut() = Some(Shell { app, canvas, title: String::new(), clicks: (0, Instant::now(), (0.0, 0.0), None), tracked: false, broken: 0, before: None, awake: false, caught: false }));
     window
 }
 
@@ -551,6 +553,32 @@ mod tests {
         with(|shell| shell.app.set(Timer::Lock, 0));
         handle(window, WM_TIMER, WPARAM(TIMER), LPARAM(0));
         assert!(with(|shell| !shell.app.unlocked && shell.app.folder != ours && shell.app.photos.is_empty()).unwrap());
+        drop(stand_out());
+        unsafe { let _ = DestroyWindow(window); }
+    }
+
+    #[test]
+    fn windows_can_hold_the_mouse_while_it_moves_the_window() {
+        let work = samples::scratch("held");
+        let home = samples::trip(&work);
+        let bench = Bench::open(&work, &home, (1440, 850), 1.0);
+        let photo = bench.photo("DSCF2146");
+        let (x, y) = bench.place(&Act::Tile(Tile::Photo(photo))).center();
+        let window = stand_in(bench);
+        let is_held = || unsafe { GetCapture() } == window;
+        // Something new comes in while somebody moves the window.
+        unsafe { SetCapture(window); }
+        for (message, wparam, lparam) in [(WM_APP, 0, 0), (WM_TIMER, TIMER, 0), (WM_PAINT, 0, 0), (WM_SIZE, SIZE_RESTORED as usize, 850 << 16 | 1440)] {
+            handle(window, message, WPARAM(wparam), LPARAM(lparam));
+            assert!(is_held(), "message {message}");
+        }
+        unsafe { let _ = ReleaseCapture(); }
+        // What the app holds on to by itself is let go of again.
+        let at = LPARAM((y as isize) << 16 | x as isize);
+        handle(window, WM_LBUTTONDOWN, WPARAM(0), at);
+        assert!(is_held() && with(|shell| shell.app.grab.is_some()).unwrap());
+        handle(window, WM_LBUTTONUP, WPARAM(0), at);
+        assert!(!is_held());
         drop(stand_out());
         unsafe { let _ = DestroyWindow(window); }
     }
